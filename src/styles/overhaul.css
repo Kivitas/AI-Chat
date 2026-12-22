@@ -259,7 +259,7 @@
   padding: 5px 9px;
   font-size: 0.74rem;
   font-weight: 550;
-  max-width: 240px;
+  max-width: 340px;
   transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
 }
 .model-picker-trigger:hover:not(:disabled),
@@ -994,12 +994,19 @@
 .toggle-inline {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  justify-content: flex-start;
+  gap: 8px;
   font-size: 0.77rem;
   font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
-.toggle-inline input {
+.toggle-inline input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex-shrink: 0;
   accent-color: var(--accent);
 }
 .provider-action-group {

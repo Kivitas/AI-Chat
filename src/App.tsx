@@ -2,7 +2,6 @@ import {
   Archive,
   Cpu,
   FileUp,
-  Film,
   Image,
   KeyRound,
   Lock,
@@ -25,12 +24,16 @@ import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } f
 import type { ChangeEvent, MouseEvent as ReactMouseEvent } from "react";
 import "./App.css";
 import "./styles/overhaul.css";
+import "./styles/studio-and-code.css";
 import { WorkspacePanel } from "./WorkspacePanel";
+import { CodeView } from "./components/CodeView";
 import { Collapsible } from "./components/Collapsible";
 import { Composer } from "./components/Composer";
 import { DiagnosticsView } from "./components/DiagnosticsView";
 import type { GenerationStats } from "./components/DiagnosticsView";
 import { EmptyChatState } from "./components/EmptyChatState";
+import { MediaLightbox } from "./components/MediaLightbox";
+import { MediaStudioView } from "./components/MediaStudioView";
 import { MessageItem } from "./components/MessageItem";
 import { ModelPicker } from "./components/ModelPicker";
 import { ProvidersView } from "./components/ProvidersView";
@@ -76,6 +79,7 @@ import type {
   ChatMessage,
   DiagnosticsReport,
   MediaAsset,
+  MediaGenerationOptions,
   PathConfig,
   ProviderConfig,
   ProviderId,
@@ -92,34 +96,6 @@ type MediaGenerationProgressEvent = {
   progress?: number | null;
   elapsedMs: number;
 };
-type GalleryAsset = MediaAsset & { chatTitle: string };
-
-function MediaCard({ asset }: { asset: GalleryAsset }) {
-  const src = backend.toAssetUrl(asset.thumbnailPath ?? asset.path);
-  const isPending = asset.path.startsWith("pending://") || asset.status === "pending" || asset.status === "failed";
-  return (
-    <div className="media-card">
-      <div className="preview-thumb">
-        {asset.kind === "image" && src && !isPending ? (
-          <img src={src} alt={asset.sourceLabel ?? "Image attachment"} />
-        ) : asset.kind === "video" && src && !isPending ? (
-          <video src={src} controls preload="metadata" />
-        ) : asset.kind === "file" && asset.contentPreview ? (
-          <pre>{asset.contentPreview.replace(/^Extracted text from .*?:\n/, "").slice(0, 260)}</pre>
-        ) : asset.kind === "video" ? (
-          <Film size={22} />
-        ) : asset.kind === "file" ? (
-          <FileUp size={22} />
-        ) : (
-          <Image size={22} />
-        )}
-      </div>
-      <strong>{asset.sourceLabel ?? asset.prompt ?? asset.kind}</strong>
-      <span>{asset.chatTitle}{asset.status ? ` · ${asset.status}` : ""}</span>
-      {asset.prompt && <small>{asset.prompt}</small>}
-    </div>
-  );
-}
 
 function buildProviderConfigsDraft(snap: AppSnapshot): Record<string, ProviderConfig> {
   const map: Record<string, ProviderConfig> = {};
@@ -196,6 +172,7 @@ export default function App() {
   const [generationHistory, setGenerationHistory] = useState<GenerationStats[]>([]);
   const [incognitoMessages, setIncognitoMessages] = useState<Record<string, ChatMessage[]>>({});
   const [showWorkspacePanel, setShowWorkspacePanel] = useState(false);
+  const [lightboxAsset, setLightboxAsset] = useState<MediaAsset | null>(null);
 
   // settings & providers
   const [pathsDraft, setPathsDraft] = useState<PathConfig | null>(null);
@@ -556,11 +533,6 @@ export default function App() {
     );
   }, [snap, deferredSearch, showArchived]);
 
-  const gallery = useMemo(
-    () => snap?.chats.flatMap((c) => c.messages.flatMap((m) => m.attachments.map((a) => ({ ...a, chatTitle: c.title })))) ?? [],
-    [snap],
-  );
-
   const modelId = activeChat?.settings.modelId ?? "";
   const hasModels = chatModels.length > 0;
   const preferredChatModel = useMemo(() => pickPreferredChatModel(chatModels), [chatModels]);
@@ -581,12 +553,17 @@ export default function App() {
 
   const imageRuntime = snap?.runtimes.find((r) => r.kind === "image") ?? null;
   const videoRuntime = snap?.runtimes.find((r) => r.kind === "video") ?? null;
+  const audioRuntime = snap?.runtimes.find((r) => r.kind === "audio") ?? null;
+  const audioModels = snap?.audioModels ?? [];
   const canGenerateLocalImage = Boolean(imageRuntime?.available && imageModels.length);
-  const canGenerateProviderImage = Boolean(providerStatusById.get("openai")?.available);
+  const canGenerateProviderImage = Boolean(snap?.providers.some((p) => p.supportsImageGen && p.available));
   const canGenerateLocalVideo = Boolean(videoRuntime?.available && videoModels.length);
-  const canGenerateProviderVideo = Boolean(providerStatusById.get("openai")?.available);
+  const canGenerateProviderVideo = Boolean(snap?.providers.some((p) => p.supportsVideoGen && p.available));
+  const canGenerateLocalAudio = Boolean(audioRuntime?.available && audioModels.length);
+  const canGenerateProviderAudio = Boolean(snap?.providers.some((p) => p.supportsAudioGen && p.available));
   const canGenerateImage = canGenerateLocalImage || canGenerateProviderImage;
   const canGenerateVideo = canGenerateLocalVideo || canGenerateProviderVideo;
+  const canGenerateAudio = canGenerateLocalAudio || canGenerateProviderAudio;
   const inputTok = estimateTokens(text);
 
   const menuW = 190;
@@ -1018,89 +995,183 @@ export default function App() {
     }
   }
 
-  async function generate(kind: "image" | "video") {
-    if (!activeChat || !genPrompt.trim() || busy) return;
-    if (incognito) {
+  async function generate(kind: "image" | "video" | "audio", options?: MediaGenerationOptions, promptOverride?: string) {
+    if (!activeChat && !promptOverride) return;
+    const request = (promptOverride ?? genPrompt).trim();
+    if (!request || busy) return;
+    if (incognito && !promptOverride) {
       setToast("Media generation is disabled in incognito because outputs are saved locally.");
       return;
     }
-    const request = genPrompt.trim();
-    const ready = kind === "image" ? canGenerateImage : canGenerateVideo;
+    const ready = kind === "image" ? canGenerateImage : kind === "video" ? canGenerateVideo : canGenerateAudio;
     if (!ready) {
       const openaiStatus = providerStatusById.get("openai");
-      const providerHint = openaiStatus?.hasKey ? "enable remote providers" : "add an OpenAI API key";
-      setToast(`Add a local ${kind} runtime/model, or ${providerHint} in Providers, before generating ${kind}s.`);
+      const providerHint = openaiStatus?.hasKey ? "enable remote providers" : "add a compatible API key";
+      setToast(`Add a local ${kind} runtime/model, or ${providerHint} in Providers, before generating ${kind}.`);
       return;
     }
+    const labelCap = kind === "image" ? "Image" : kind === "video" ? "Video" : "Audio";
     const pendingId = `pending-media-${kind}-${Date.now()}`;
-    const pendingMessage: ChatMessage = {
-      id: pendingId,
-      role: "media",
-      text: `Generating ${kind}.\n\nPrompt:\n${request}`,
-      createdAt: new Date().toISOString(),
-      pinned: false,
-      attachments: [
-        {
-          id: `${pendingId}-asset`,
-          kind,
-          path: `pending://${kind}/${pendingId}`,
-          thumbnailPath: null,
-          contentPreview: request,
-          prompt: request,
-          status: "pending",
-          modelUsed: (canGenerateLocalImage && kind === "image") || (canGenerateLocalVideo && kind === "video") ? "Local runtime" : "OpenAI provider",
-          seed: null,
-          sourceLabel: `${kind === "image" ? "Image" : "Video"} generating`,
-        },
-      ],
-    };
-    pendingMediaRef.current[`${activeChat.id}:${kind}`] = pendingId;
-    setSnap((prev) =>
-      prev
-        ? {
-            ...prev,
-            chats: prev.chats.map((c) =>
-              c.id === activeChat.id ? { ...c, messages: [...c.messages, pendingMessage], updatedAt: pendingMessage.createdAt } : c,
-            ),
-          }
-        : prev,
-    );
-    scrollToBottom("auto");
-    setBusy(true);
-    try {
-      const fn = kind === "image" ? backend.generateImageFromChat : backend.generateVideoFromChat;
-      setSnap(await fn(activeChat.id, request));
-      setGenPrompt("");
-      setShowGen(false);
-    } catch (e) {
-      const message = `${kind === "image" ? "Image" : "Video"} generation failed: ${errMsg(e)}`;
-      setToast(message);
+    if (activeChat && !promptOverride) {
+      const pendingMessage: ChatMessage = {
+        id: pendingId,
+        role: "media",
+        text: `Generating ${kind}.\n\nPrompt:\n${request}`,
+        createdAt: new Date().toISOString(),
+        pinned: false,
+        attachments: [
+          {
+            id: `${pendingId}-asset`,
+            kind,
+            path: `pending://${kind}/${pendingId}`,
+            thumbnailPath: null,
+            contentPreview: request,
+            prompt: request,
+            status: "pending",
+            modelUsed:
+              (canGenerateLocalImage && kind === "image") ||
+              (canGenerateLocalVideo && kind === "video") ||
+              (canGenerateLocalAudio && kind === "audio")
+                ? "Local runtime"
+                : options?.providerId || "API provider",
+            seed: null,
+            sourceLabel: `${labelCap} generating`,
+          },
+        ],
+      };
+      pendingMediaRef.current[`${activeChat.id}:${kind}`] = pendingId;
       setSnap((prev) =>
         prev
           ? {
               ...prev,
               chats: prev.chats.map((c) =>
-                c.id === activeChat.id
-                  ? {
-                      ...c,
-                      messages: c.messages.map((m) =>
-                        m.id === pendingId
-                          ? {
-                              ...m,
-                              text: message,
-                              attachments: m.attachments.map((a) => ({ ...a, status: "failed", sourceLabel: "Generation failed" })),
-                            }
-                          : m,
-                      ),
-                    }
-                  : c,
+                c.id === activeChat.id ? { ...c, messages: [...c.messages, pendingMessage], updatedAt: pendingMessage.createdAt } : c,
               ),
             }
           : prev,
       );
+      scrollToBottom("auto");
+    }
+    setBusy(true);
+    try {
+      let nextSnap: AppSnapshot;
+      if (promptOverride) {
+        nextSnap = await backend.generateMediaStudio(kind, request, activeChat?.id ?? null, options ?? null);
+        setToast(`${labelCap} generated and saved to gallery`);
+      } else {
+        const fn =
+          kind === "image"
+            ? backend.generateImageFromChat
+            : kind === "video"
+              ? backend.generateVideoFromChat
+              : backend.generateAudioFromChat;
+        nextSnap = await fn(activeChat!.id, request, options ?? null);
+        setGenPrompt("");
+        setShowGen(false);
+      }
+      setSnap(nextSnap);
+    } catch (e) {
+      const message = `${labelCap} generation failed: ${errMsg(e)}`;
+      setToast(message);
+      if (activeChat && !promptOverride) {
+        setSnap((prev) =>
+          prev
+            ? {
+                ...prev,
+                chats: prev.chats.map((c) =>
+                  c.id === activeChat.id
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === pendingId
+                            ? {
+                                ...m,
+                                text: message,
+                                attachments: m.attachments.map((a) => ({ ...a, status: "failed", sourceLabel: "Generation failed" })),
+                              }
+                            : m,
+                        ),
+                      }
+                    : c,
+                ),
+              }
+            : prev,
+        );
+      }
     } finally {
-      delete pendingMediaRef.current[`${activeChat.id}:${kind}`];
+      if (activeChat && !promptOverride) {
+        delete pendingMediaRef.current[`${activeChat.id}:${kind}`];
+      }
       setBusy(false);
+    }
+  }
+
+  async function handleStudioGenerate(
+    kind: "image" | "video" | "audio",
+    prompt: string,
+    options: MediaGenerationOptions,
+  ) {
+    await generate(kind, options, prompt);
+  }
+
+  async function handleDeleteMediaAsset(chatId: string, messageId: string, assetId: string) {
+    try {
+      setSnap(await backend.deleteMediaAsset(chatId, messageId, assetId));
+      setToast("Media asset removed");
+    } catch (e) {
+      setToast(errMsg(e));
+    }
+  }
+
+  async function handleCodeSendPrompt(prompt: string): Promise<AppSnapshot | null> {
+    if (!activeChat) return null;
+    const chatId = activeChat.id;
+    setGenerating((g) => ({ ...g, [chatId]: true }));
+    try {
+      const next = await backend.sendChatMessage(chatId, prompt);
+      setSnap(next);
+      return next;
+    } catch (e) {
+      setToast(errMsg(e));
+      return null;
+    } finally {
+      setGenerating((g) => {
+        const n = { ...g };
+        delete n[chatId];
+        return n;
+      });
+    }
+  }
+
+  async function handleCodeApplyTools(chatId: string, messageId: string): Promise<AppSnapshot | null> {
+    setBusy(true);
+    try {
+      const next = await backend.applyChatTools(chatId, messageId);
+      setSnap(next);
+      return next;
+    } catch (e) {
+      setToast(errMsg(e));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCodeContinue(chatId: string): Promise<AppSnapshot | null> {
+    setGenerating((g) => ({ ...g, [chatId]: true }));
+    try {
+      const next = await backend.continueChat(chatId);
+      setSnap(next);
+      return next;
+    } catch (e) {
+      setToast(errMsg(e));
+      return null;
+    } finally {
+      setGenerating((g) => {
+        const n = { ...g };
+        delete n[chatId];
+        return n;
+      });
     }
   }
 
@@ -1478,6 +1549,7 @@ export default function App() {
                             }
                             onRegenerate={(cId, mId) => void handleRegenerate(cId, mId)}
                             onDelete={(cId, mId) => void run(() => backend.deleteMessage(cId, mId))}
+                            onPreviewMedia={(asset) => setLightboxAsset(asset)}
                           />
                         ))
                       )}
@@ -1511,6 +1583,7 @@ export default function App() {
                     genPrompt={genPrompt}
                     canGenerateImage={canGenerateImage}
                     canGenerateVideo={canGenerateVideo}
+                    canGenerateAudio={canGenerateAudio}
                     inputTokens={inputTok}
                     showPerformance={showPerformance}
                     lastStats={lastStats}
@@ -1532,6 +1605,37 @@ export default function App() {
                 </>
               )}
             </div>
+          )}
+
+          {/* ── Code Mode view ── */}
+          {view === "code" && (
+            <CodeView
+              snap={snap}
+              activeChat={activeChat}
+              chatModels={chatModels}
+              providers={snap.providers}
+              isGenerating={Boolean(activeChat && generating[activeChat.id])}
+              busy={busy}
+              onSelectModel={(nextModelId) => {
+                if (activeChat) {
+                  void run(() => backend.setChatSettings(settingsPayload(activeChat, { modelId: nextModelId || null })));
+                }
+              }}
+              onManageProviders={() => setView("providers")}
+              onPickWorkspace={async () => {
+                if (!activeChat) {
+                  setToast("Create or select a chat first to attach a workspace folder.");
+                  return;
+                }
+                await attachFolder();
+              }}
+              onSendAgentPrompt={handleCodeSendPrompt}
+              onApplyMessageTools={handleCodeApplyTools}
+              onContinueAgent={handleCodeContinue}
+              onStopGeneration={() => void handleStopGeneration()}
+              onError={(msg) => setToast(msg)}
+              onNotice={(msg) => setToast(msg)}
+            />
           )}
 
           {/* ── Providers view ── */}
@@ -1570,14 +1674,14 @@ export default function App() {
                 <p className="compact-note">
                   Local models directory: <code style={{ fontSize: "0.68rem", wordBreak: "break-all" }}>{snap.directories.modelsDir}</code>
                 </p>
-                {![...snap.chatModels, ...snap.imageModels, ...snap.videoModels].length ? (
+                {![...snap.chatModels, ...snap.imageModels, ...snap.videoModels, ...audioModels].length ? (
                   <p className="compact-note">No models available. Add .gguf files or configure an API provider, then rescan.</p>
                 ) : (
                   <div className="table-wrap">
                     <table className="list-table">
                       <thead><tr><th>Name</th><th>Source</th><th>Type</th><th>Size</th><th>Status</th></tr></thead>
                       <tbody>
-                        {[...snap.chatModels, ...snap.imageModels, ...snap.videoModels].map((m) => (
+                        {[...snap.chatModels, ...snap.imageModels, ...snap.videoModels, ...audioModels].map((m) => (
                           <tr key={m.id}>
                             <td>{m.name}{technicalMode && <small className="row-tech">{m.id} · {m.path}</small>}</td>
                             <td>{m.providerId ? (providerStatusById.get(m.providerId as ProviderId)?.label ?? m.providerId) : "Local"}</td>
@@ -1614,17 +1718,20 @@ export default function App() {
             </section>
           )}
 
-          {/* ── Gallery view ── */}
-          {view === "gallery" && (
-            <section className="view-stack">
-              <Collapsible title="Media" icon={<Image size={14} />}>
-                {!gallery.length ? (
-                  <p className="compact-note">No media attachments or generated assets yet.</p>
-                ) : (
-                  <div className="gallery-grid">{gallery.map((a) => <MediaCard key={a.id} asset={a} />)}</div>
-                )}
-              </Collapsible>
-            </section>
+          {/* ── Media Studio & Gallery view ── */}
+          {(view === "studio" || view === "gallery") && (
+            <MediaStudioView
+              snap={snap}
+              initialTab={view === "gallery" ? "gallery" : "image"}
+              busy={busy}
+              canGenerateImage={canGenerateImage}
+              canGenerateVideo={canGenerateVideo}
+              canGenerateAudio={canGenerateAudio}
+              onGenerate={handleStudioGenerate}
+              onDeleteAsset={handleDeleteMediaAsset}
+              onOpenLightbox={setLightboxAsset}
+              onOpenProviders={() => setView("providers")}
+            />
           )}
 
           {/* ── Settings view ── */}
@@ -2122,6 +2229,8 @@ export default function App() {
           </form>
         </div>
       )}
+
+      <MediaLightbox asset={lightboxAsset} onClose={() => setLightboxAsset(null)} />
 
       {toast && (
         <div

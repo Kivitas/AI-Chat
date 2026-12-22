@@ -1,5 +1,7 @@
 export type ViewId =
   | "chat"
+  | "code"
+  | "studio"
   | "providers"
   | "models"
   | "gallery"
@@ -21,7 +23,7 @@ export type ProviderId =
   | "custom";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool" | "media";
-export type MediaType = "image" | "video" | "file";
+export type MediaType = "image" | "video" | "audio" | "file";
 export type GenerationStatus = "pending" | "ready" | "failed";
 
 export interface PathConfig {
@@ -30,11 +32,13 @@ export interface PathConfig {
   modelsDir: string;
   imageModelsDir: string;
   videoModelsDir: string;
+  audioModelsDir?: string | null;
   charactersDir: string;
   chatsDir: string;
   mediaDir: string;
   imagesDir: string;
   videosDir: string;
+  audioDir?: string | null;
   thumbnailsDir: string;
   configDir: string;
   profilesDir: string;
@@ -124,7 +128,7 @@ export interface ModelRecord {
   id: string;
   name: string;
   path: string;
-  kind: "chat" | "image" | "video";
+  kind: "chat" | "image" | "video" | "audio";
   sizeBytes: number;
   lastModified?: string | null;
   available: boolean;
@@ -136,7 +140,7 @@ export interface ModelRecord {
 
 export interface RuntimeRecord {
   id: string;
-  kind: "chat" | "image" | "video";
+  kind: "chat" | "image" | "video" | "audio";
   name: string;
   path: string;
   available: boolean;
@@ -163,6 +167,7 @@ export interface ProviderStatus {
   note: string;
   supportsImageGen: boolean;
   supportsVideoGen: boolean;
+  supportsAudioGen?: boolean;
 }
 
 export interface ProviderModelInfo {
@@ -242,6 +247,40 @@ export interface ToolCallResult {
   success: boolean;
   message: string;
   content?: string | null;
+  diffPreview?: string | null;
+}
+
+export interface MediaGenerationOptions {
+  providerId?: string | null;
+  model?: string | null;
+  size?: string | null;
+  quality?: string | null;
+  format?: string | null;
+  voice?: string | null;
+  speed?: number | null;
+  durationSeconds?: number | null;
+}
+
+export interface WorkspaceSearchHit {
+  relPath: string;
+  line: number;
+  text: string;
+}
+
+export interface WorkspaceGitStatus {
+  isRepo: boolean;
+  branch: string;
+  statusLines: string[];
+  diffSummary: string;
+}
+
+export interface CommandOutput {
+  command: string;
+  exitCode?: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  success: boolean;
 }
 
 export interface ChatRecord {
@@ -294,6 +333,7 @@ export interface AppSnapshot {
   chatModels: ModelRecord[];
   imageModels: ModelRecord[];
   videoModels: ModelRecord[];
+  audioModels?: ModelRecord[];
   providers: ProviderStatus[];
   runtimes: RuntimeRecord[];
 }

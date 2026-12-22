@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -29,22 +29,23 @@ use crate::{
     error::{AppError, AppResult},
     models::{
         AppSnapshot, AuthCapabilities, BackupRecord, BackupResult, CharacterRecord, ChatMessage,
-        ChatRecord, ChatSettings, ChatSettingsUpdatePayload, DiagnosticsReport, FolderContext,
-        FolderFile, GenerationConfig, MediaAsset, MediaPromptPreview, ModelRecord, ProfileRecord,
-        ProviderConfig, ProviderModelInfo, ProviderTestResult, SaveCharacterPayload,
-        SaveProfilePayload, SettingsUpdatePayload, SetupPayload, ToolCall, ToolCallResult,
+        ChatRecord, ChatSettings, ChatSettingsUpdatePayload, CommandOutput, DiagnosticsReport,
+        FolderContext, FolderFile, GenerationConfig, MediaAsset, MediaGenerationOptions,
+        MediaPromptPreview, ModelRecord, ProfileRecord, ProviderConfig, ProviderModelInfo,
+        ProviderTestResult, SaveCharacterPayload, SaveProfilePayload, SettingsUpdatePayload,
+        SetupPayload, ToolCall, ToolCallResult, WorkspaceGitStatus, WorkspaceSearchHit,
     },
     portable::{
         detect_app_root, folder_size, load_or_create_config, read_json, resolve_paths, to_iso_time,
         write_json,
     },
     providers::{
-        fetch_provider_models as fetch_remote_provider_models, generate_provider_image,
-        generate_provider_reply, generate_provider_reply_streaming, generate_provider_video,
-        parse_provider_model_id, preferred_image_provider, preferred_provider_kind,
-        preferred_video_provider, provider_models, provider_statuses,
-        test_provider_connection as probe_provider_connection, ChatTurn, ProviderKind,
-        ProviderRequest,
+        fetch_provider_models as fetch_remote_provider_models, generate_provider_audio,
+        generate_provider_image, generate_provider_reply, generate_provider_reply_streaming,
+        generate_provider_video, parse_provider_model_id, preferred_audio_provider,
+        preferred_image_provider, preferred_provider_kind, preferred_video_provider,
+        provider_models, provider_statuses, test_provider_connection as probe_provider_connection,
+        ChatTurn, ProviderKind, ProviderRequest,
     },
     storage::{AppStorage, ProviderSecrets},
 };
@@ -155,6 +156,7 @@ fn read_snapshot(app: &AppHandle, session_state: &SessionState) -> AppResult<App
     let locked = session_state.master_key.is_none();
 
     let (mut chat_models, image_models, video_models) = storage.scan_models()?;
+    let audio_models = storage.scan_audio_models().unwrap_or_default();
     let runtimes = storage.scan_runtimes()?;
     let profile = storage.load_profile(session_state.username.as_deref())?;
     let character = storage.load_character(session_state.username.as_deref())?;
@@ -183,7 +185,7 @@ fn read_snapshot(app: &AppHandle, session_state: &SessionState) -> AppResult<App
             if active_provider_count == 1 { "" } else { "s" }
         )
     } else if provider_mode_enabled {
-        "Remote providers enabled. Configure an API key or local server endpoint in Settings → Providers."
+        "Remote providers enabled. Configure an API key or local server endpoint in Providers."
             .to_string()
     } else {
         "Offline-only mode is active. No cloud, analytics, hosted sync, or remote providers are enabled."
@@ -237,6 +239,7 @@ fn read_snapshot(app: &AppHandle, session_state: &SessionState) -> AppResult<App
         chat_models,
         image_models,
         video_models,
+        audio_models,
         providers,
         runtimes,
     })
@@ -436,6 +439,14 @@ fn runtime_executable_candidates(kind: &str) -> &'static [&'static str] {
             "comfy-portable",
         ],
         "video" => &["video-runtime.exe", "video-runtime"],
+        "audio" => &[
+            "audio-runtime.exe",
+            "audio-runtime",
+            "piper.exe",
+            "piper",
+            "kokoro.exe",
+            "kokoro",
+        ],
         _ => &[],
     }
 }
@@ -470,6 +481,8 @@ fn extract_media_request(prompt: &str) -> String {
 fn allowed_media_extensions(kind: &str) -> &'static [&'static str] {
     if kind == "video" {
         &["mp4", "webm", "mov", "mkv"]
+    } else if kind == "audio" {
+        &["mp3", "wav", "ogg", "opus", "flac", "m4a", "aac"]
     } else {
         &["png", "jpg", "jpeg", "webp", "gif"]
     }
@@ -814,7 +827,7 @@ fn build_chat_prompt_parts(
 
     // Agentic tool-call instructions (only when a folder is attached)
     let agentic_instructions = if folder_path_opt.is_some() {
-        "\n\nAgentic file editing & execution:\nYou may create, edit, delete files, and run shell commands in the workspace folder by emitting `<tool_call>` blocks AFTER your response text. Supported actions: write_file, create_file, edit_file, delete_file, read_file, run_command.\nFormat for files:\n<tool_call>\n  <action>write_file</action>\n  <path>relative/path/to/file.ext</path>\n  <content>\nfull file content here\n  </content>\n</tool_call>\nFormat for commands:\n<tool_call>\n  <action>run_command</action>\n  <path>.</path>\n  <content>\nnpm run build\n  </content>\n</tool_call>\nPaths must be relative to the workspace root. Absolute paths and path traversal (../) are rejected. Only emit tool calls when the user explicitly asks you to create or modify files or run commands. Always explain what you are doing before the tool call block."
+        "\n\nAgentic coding tools (Claude Code / Codex style):\nYou can inspect, search, edit, and run commands inside the workspace folder by emitting `<tool_call>` blocks AFTER your brief explanation.\nSupported actions: read_file, list_files, search_code, patch_file, write_file, create_file, delete_file, run_command.\nPrefer `patch_file` for edits to existing files (surgical search/replace) and `write_file` only for new or small files.\n\nSurgical edit format:\n<tool_call>\n  <action>patch_file</action>\n  <path>src/example.ts</path>\n  <search>exact existing lines</search>\n  <replace>new replacement lines</replace>\n</tool_call>\n\nFull file write format:\n<tool_call>\n  <action>write_file</action>\n  <path>relative/path/to/file.ext</path>\n  <content>full file content</content>\n</tool_call>\n\nSearch / list / read / command format:\n<tool_call>\n  <action>search_code</action>\n  <path>.</path>\n  <content>query text</content>\n</tool_call>\n<tool_call>\n  <action>run_command</action>\n  <path>.</path>\n  <content>npm run build</content>\n</tool_call>\n\nAll paths must be relative to the workspace root. Absolute paths and `../` traversal are rejected."
     } else {
         ""
     };
@@ -1120,34 +1133,150 @@ fn folder_context_for_prompt(folder_path: &str) -> String {
 
 // ─ Agentic tool call parsing & execution ──────────────────────────────────────────────────
 
+fn safe_truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let truncated: String = input.chars().take(max_chars).collect();
+    format!("{truncated}... (truncated)")
+}
+
+/// Rejects absolute paths and `..` traversal components and resolves inside `folder_root`.
+fn resolve_safe_workspace_path(folder_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let trimmed = rel_path.trim();
+    let candidate = if trimmed.is_empty() {
+        Path::new(".")
+    } else {
+        Path::new(trimmed)
+    };
+    if candidate.is_absolute() {
+        return Err("Rejected: absolute paths are not allowed in tool calls.".to_string());
+    }
+    let mut normalized = PathBuf::new();
+    for component in candidate.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                return Err(
+                    "Rejected: path traversal (..) outside workspace is not allowed.".to_string(),
+                );
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err("Rejected: absolute paths are not allowed in tool calls.".to_string());
+            }
+        }
+    }
+    let joined = folder_root.join(&normalized);
+    if let (Ok(canon_root), Ok(canon_target)) =
+        (fs::canonicalize(folder_root), fs::canonicalize(&joined))
+    {
+        if !canon_target.starts_with(&canon_root) {
+            return Err("Rejected: symlink resolves outside the workspace directory.".to_string());
+        }
+    }
+    Ok(joined)
+}
+
+fn build_patch_diff_preview(path: &str, search: &str, replace: &str) -> String {
+    let mut out = format!("--- a/{path}\n+++ b/{path}\n@@ patch @@\n");
+    for line in search.lines() {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in replace.lines() {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    safe_truncate_chars(&out, 4000)
+}
+
+fn search_workspace_in_dir(root: &Path, query: &str, max_hits: usize) -> Vec<WorkspaceSearchHit> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !should_skip_path(e.path()))
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+    {
+        if hits.len() >= max_hits {
+            break;
+        }
+        let path = entry.path();
+        if !is_text_file(path) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (idx, line) in content.lines().enumerate() {
+            if line.to_ascii_lowercase().contains(&needle) {
+                hits.push(WorkspaceSearchHit {
+                    rel_path: rel.clone(),
+                    abs_path: path.to_string_lossy().to_string(),
+                    line: idx + 1,
+                    snippet: safe_truncate_chars(line.trim(), 200),
+                });
+                if hits.len() >= max_hits {
+                    break;
+                }
+            }
+        }
+    }
+    hits
+}
+
 /// Extract `<tool_call>...</tool_call>` blocks from model output.
 /// Returns (cleaned_text_without_tool_calls, Vec<ToolCall>).
 fn parse_tool_calls(response: &str) -> (String, Vec<ToolCall>) {
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut cleaned = response.to_string();
 
-    // Find all <tool_call>...</tool_call> blocks
-    let search_from = 0;
-    while let Some(start) = cleaned[search_from..].find("<tool_call>") {
-        let abs_start = search_from + start;
+    while let Some(abs_start) = cleaned.find("<tool_call>") {
         if let Some(rel_end) = cleaned[abs_start..].find("</tool_call>") {
             let abs_end = abs_start + rel_end + "</tool_call>".len();
             let block = &cleaned[abs_start + "<tool_call>".len()..abs_start + rel_end];
 
-            // Parse action
-            let action = extract_xml_tag(block, "action").unwrap_or_default();
-            let path = extract_xml_tag(block, "path").unwrap_or_default();
+            let action = extract_xml_tag(block, "action")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let path = extract_xml_tag(block, "path")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             let content = extract_xml_tag(block, "content");
+            let search = extract_xml_tag_raw(block, "search");
+            let replace = extract_xml_tag_raw(block, "replace");
 
             if !action.is_empty() {
                 calls.push(ToolCall {
                     action,
                     path,
                     content,
+                    search,
+                    replace,
                 });
             }
 
-            // Expand abs_start backwards to eat ```xml if it's there
             let before = &cleaned[..abs_start];
             let mut remove_start = abs_start;
             if before.trim_end().ends_with("```xml") {
@@ -1160,7 +1289,6 @@ fn parse_tool_calls(response: &str) -> (String, Vec<ToolCall>) {
                 }
             }
 
-            // Expand abs_end forwards to eat ``` if it's there
             let after = &cleaned[abs_end..];
             let mut remove_end = abs_end;
             if after.trim_start().starts_with("```") {
@@ -1170,7 +1298,6 @@ fn parse_tool_calls(response: &str) -> (String, Vec<ToolCall>) {
             }
 
             cleaned.replace_range(remove_start..remove_end, "");
-            // Don't advance search_from — the string shrank
         } else {
             break;
         }
@@ -1180,71 +1307,175 @@ fn parse_tool_calls(response: &str) -> (String, Vec<ToolCall>) {
 }
 
 fn extract_xml_tag(text: &str, tag: &str) -> Option<String> {
+    extract_xml_tag_raw(text, tag).map(|s| s.trim().to_string())
+}
+
+fn extract_xml_tag_raw(text: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = text.find(&open)? + open.len();
     let end = text[start..].find(&close)? + start;
-    Some(text[start..end].trim().to_string())
+    let raw = &text[start..end];
+    let stripped = raw
+        .strip_prefix('\n')
+        .unwrap_or(raw)
+        .strip_suffix('\n')
+        .unwrap_or(raw);
+    Some(stripped.to_string())
 }
 
-/// Execute a list of tool calls inside `folder_root`.
-/// All paths are validated to be within the folder root (no traversal).
+fn run_shell_in_dir(dir: &Path, cmd: &str) -> Result<CommandOutput, String> {
+    let started = std::time::Instant::now();
+    #[cfg(target_os = "windows")]
+    let mut process = Command::new("cmd");
+    #[cfg(target_os = "windows")]
+    process.args(["/C", cmd]);
+
+    #[cfg(not(target_os = "windows"))]
+    let mut process = Command::new("sh");
+    #[cfg(not(target_os = "windows"))]
+    process.args(["-c", cmd]);
+
+    process.current_dir(dir);
+
+    let output = process
+        .output()
+        .map_err(|e| format!("Command execution failed: {e}"))?;
+    let stdout = safe_truncate_chars(&String::from_utf8_lossy(&output.stdout), 12_000);
+    let stderr = safe_truncate_chars(&String::from_utf8_lossy(&output.stderr), 12_000);
+    Ok(CommandOutput {
+        command: cmd.to_string(),
+        exit_code: output.status.code(),
+        success: output.status.success(),
+        stdout,
+        stderr,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Execute a list of tool calls inside `folder_root` with strict traversal validation.
 fn execute_tool_calls(folder_root: &Path, calls: &[ToolCall]) -> Vec<ToolCallResult> {
     calls
         .iter()
         .map(|call| {
-            // Sanitise path: must be relative and inside folder_root
-            let rel = Path::new(&call.path);
-            if rel.is_absolute() {
-                return ToolCallResult {
-                    action: call.action.clone(),
-                    path: call.path.clone(),
-                    success: false,
-                    message: "Rejected: absolute paths are not allowed in tool calls.".to_string(),
-                    content: None,
-                };
-            }
-            let abs = folder_root.join(rel);
-            // Canonicalise to catch `../../` traversal
-            // We check the prefix before writing, after creating parent dirs
-            let resolved = match abs.parent() {
-                Some(parent) => {
-                    let _ = fs::create_dir_all(parent);
-                    abs.clone()
+            let resolved = match resolve_safe_workspace_path(folder_root, &call.path) {
+                Ok(path) => path,
+                Err(msg) => {
+                    return ToolCallResult {
+                        action: call.action.clone(),
+                        path: call.path.clone(),
+                        success: false,
+                        message: msg,
+                        content: None,
+                        diff_preview: None,
+                    };
                 }
-                None => abs.clone(),
             };
-            // Safety: reject paths that escape the folder root
-            let root_str = folder_root.to_string_lossy();
-            let resolved_str = resolved.to_string_lossy();
-            if !resolved_str.starts_with(root_str.as_ref()) {
-                return ToolCallResult {
-                    action: call.action.clone(),
-                    path: call.path.clone(),
-                    success: false,
-                    message: "Rejected: path traversal outside workspace is not allowed."
-                        .to_string(),
-                    content: None,
-                };
-            }
 
             match call.action.as_str() {
-                "write_file" | "create_file" | "edit_file" => {
-                    let content = call.content.as_deref().unwrap_or("");
-                    match fs::write(&resolved, content) {
-                        Ok(()) => ToolCallResult {
+                "patch_file" => {
+                    let Some(search) = call.search.as_deref() else {
+                        return ToolCallResult {
                             action: call.action.clone(),
                             path: call.path.clone(),
-                            success: true,
-                            message: format!("Written {} bytes to {}", content.len(), call.path),
+                            success: false,
+                            message: "patch_file requires a <search> block.".to_string(),
                             content: None,
+                            diff_preview: None,
+                        };
+                    };
+                    let replace = call.replace.as_deref().unwrap_or("");
+                    match fs::read_to_string(&resolved) {
+                        Ok(original) => {
+                            if !original.contains(search) {
+                                ToolCallResult {
+                                    action: call.action.clone(),
+                                    path: call.path.clone(),
+                                    success: false,
+                                    message: format!(
+                                        "Patch failed: exact <search> block not found in {}",
+                                        call.path
+                                    ),
+                                    content: None,
+                                    diff_preview: None,
+                                }
+                            } else {
+                                let updated = original.replacen(search, replace, 1);
+                                let diff = build_patch_diff_preview(&call.path, search, replace);
+                                match fs::write(&resolved, &updated) {
+                                    Ok(()) => ToolCallResult {
+                                        action: call.action.clone(),
+                                        path: call.path.clone(),
+                                        success: true,
+                                        message: format!("Patched {}", call.path),
+                                        content: None,
+                                        diff_preview: Some(diff),
+                                    },
+                                    Err(e) => ToolCallResult {
+                                        action: call.action.clone(),
+                                        path: call.path.clone(),
+                                        success: false,
+                                        message: format!("Write failed: {e}"),
+                                        content: None,
+                                        diff_preview: None,
+                                    },
+                                }
+                            }
+                        }
+                        Err(e) => ToolCallResult {
+                            action: call.action.clone(),
+                            path: call.path.clone(),
+                            success: false,
+                            message: format!("Read failed: {e}"),
+                            content: None,
+                            diff_preview: None,
                         },
+                    }
+                }
+                "write_file" | "create_file" | "edit_file" => {
+                    let content = call.content.as_deref().unwrap_or("");
+                    if let Some(parent) = resolved.parent() {
+                        if let Err(e) = fs::create_dir_all(parent) {
+                            return ToolCallResult {
+                                action: call.action.clone(),
+                                path: call.path.clone(),
+                                success: false,
+                                message: format!("Failed to create parent dirs: {e}"),
+                                content: None,
+                                diff_preview: None,
+                            };
+                        }
+                    }
+                    let previous = fs::read_to_string(&resolved).ok();
+                    match fs::write(&resolved, content) {
+                        Ok(()) => {
+                            let diff = previous.map(|old| {
+                                build_patch_diff_preview(
+                                    &call.path,
+                                    &safe_truncate_chars(&old, 1500),
+                                    &safe_truncate_chars(content, 1500),
+                                )
+                            });
+                            ToolCallResult {
+                                action: call.action.clone(),
+                                path: call.path.clone(),
+                                success: true,
+                                message: format!(
+                                    "Written {} bytes to {}",
+                                    content.len(),
+                                    call.path
+                                ),
+                                content: None,
+                                diff_preview: diff,
+                            }
+                        }
                         Err(e) => ToolCallResult {
                             action: call.action.clone(),
                             path: call.path.clone(),
                             success: false,
                             message: format!("Write failed: {e}"),
                             content: None,
+                            diff_preview: None,
                         },
                     }
                 }
@@ -1255,6 +1486,7 @@ fn execute_tool_calls(folder_root: &Path, calls: &[ToolCall]) -> Vec<ToolCallRes
                         success: true,
                         message: format!("Deleted {}", call.path),
                         content: None,
+                        diff_preview: None,
                     },
                     Err(e) => ToolCallResult {
                         action: call.action.clone(),
@@ -1262,71 +1494,131 @@ fn execute_tool_calls(folder_root: &Path, calls: &[ToolCall]) -> Vec<ToolCallRes
                         success: false,
                         message: format!("Delete failed: {e}"),
                         content: None,
+                        diff_preview: None,
                     },
                 },
                 "read_file" => match fs::read_to_string(&resolved) {
-                    Ok(text) => ToolCallResult {
-                        action: call.action.clone(),
-                        path: call.path.clone(),
-                        success: true,
-                        message: format!("Read {} bytes from {}", text.len(), call.path),
-                        content: Some(text),
-                    },
+                    Ok(text) => {
+                        let clipped = safe_truncate_chars(&text, 12_000);
+                        ToolCallResult {
+                            action: call.action.clone(),
+                            path: call.path.clone(),
+                            success: true,
+                            message: format!("Read {} bytes from {}", text.len(), call.path),
+                            content: Some(clipped),
+                            diff_preview: None,
+                        }
+                    }
                     Err(e) => ToolCallResult {
                         action: call.action.clone(),
                         path: call.path.clone(),
                         success: false,
                         message: format!("Read failed: {e}"),
                         content: None,
+                        diff_preview: None,
                     },
                 },
+                "list_files" => {
+                    let target = if resolved.is_dir() {
+                        resolved
+                    } else {
+                        folder_root.to_path_buf()
+                    };
+                    let mut paths = Vec::new();
+                    for entry in WalkDir::new(&target)
+                        .follow_links(false)
+                        .into_iter()
+                        .filter_entry(|e| !should_skip_path(e.path()))
+                        .filter_map(Result::ok)
+                        .filter(|e| e.file_type().is_file())
+                    {
+                        let rel = entry
+                            .path()
+                            .strip_prefix(folder_root)
+                            .unwrap_or(entry.path())
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        paths.push(rel);
+                        if paths.len() >= 300 {
+                            break;
+                        }
+                    }
+                    let summary = paths.join("\n");
+                    ToolCallResult {
+                        action: call.action.clone(),
+                        path: call.path.clone(),
+                        success: true,
+                        message: format!("Listed {} file(s):\n```\n{summary}\n```", paths.len()),
+                        content: Some(summary),
+                        diff_preview: None,
+                    }
+                }
+                "search_code" => {
+                    let query = call.content.as_deref().unwrap_or("");
+                    let hits = search_workspace_in_dir(
+                        if resolved.is_dir() {
+                            &resolved
+                        } else {
+                            folder_root
+                        },
+                        query,
+                        60,
+                    );
+                    let formatted = hits
+                        .iter()
+                        .map(|h| format!("{}:{}: {}", h.rel_path, h.line, h.snippet))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ToolCallResult {
+                        action: call.action.clone(),
+                        path: call.path.clone(),
+                        success: true,
+                        message: if hits.is_empty() {
+                            format!("No matches for `{query}`")
+                        } else {
+                            format!("Found {} match(es):\n```\n{formatted}\n```", hits.len())
+                        },
+                        content: Some(formatted),
+                        diff_preview: None,
+                    }
+                }
                 "run_command" => {
                     let cmd = call.content.as_deref().unwrap_or("");
-                    #[cfg(target_os = "windows")]
-                    let mut process = Command::new("cmd");
-                    #[cfg(target_os = "windows")]
-                    process.args(["/C", cmd]);
-
-                    #[cfg(not(target_os = "windows"))]
-                    let mut process = Command::new("sh");
-                    #[cfg(not(target_os = "windows"))]
-                    process.args(["-c", cmd]);
-
-                    process.current_dir(&resolved);
-
-                    match process.output() {
+                    let work_dir = if resolved.is_dir() {
+                        resolved
+                    } else {
+                        folder_root.to_path_buf()
+                    };
+                    match run_shell_in_dir(&work_dir, cmd) {
                         Ok(output) => {
-                            let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                            let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                            if stdout.len() > 2000 {
-                                stdout = format!("{}... (truncated)", &stdout[..2000]);
-                            }
-                            if stderr.len() > 2000 {
-                                stderr = format!("{}... (truncated)", &stderr[..2000]);
-                            }
-                            let success = output.status.success();
-                            let mut msg =
-                                format!("Command executed with status: {}", output.status);
+                            let stdout = safe_truncate_chars(&output.stdout, 2000);
+                            let stderr = safe_truncate_chars(&output.stderr, 2000);
+                            let mut msg = format!(
+                                "Exit code: {:?} ({}ms)",
+                                output.exit_code, output.duration_ms
+                            );
                             if !stdout.is_empty() {
-                                msg.push_str(&format!("\n\nStdout:\n```\n{}\n```", stdout));
+                                msg.push_str(&format!("\n\nStdout:\n```\n{stdout}\n```"));
                             }
                             if !stderr.is_empty() {
-                                msg.push_str(&format!("\n\nStderr:\n```\n{}\n```", stderr));
+                                msg.push_str(&format!("\n\nStderr:\n```\n{stderr}\n```"));
                             }
                             ToolCallResult {
                                 action: call.action.clone(),
                                 path: call.path.clone(),
-                                success,
+                                success: output.success,
                                 message: msg.clone(),
                                 content: Some(msg),
+                                diff_preview: None,
                             }
                         }
                         Err(e) => ToolCallResult {
                             action: call.action.clone(),
                             path: call.path.clone(),
                             success: false,
-                            message: format!("Command execution failed: {e}"),
+                            message: e,
                             content: None,
+                            diff_preview: None,
                         },
                     }
                 }
@@ -1336,6 +1628,7 @@ fn execute_tool_calls(folder_root: &Path, calls: &[ToolCall]) -> Vec<ToolCallRes
                     success: false,
                     message: format!("Unknown action: {other}"),
                     content: None,
+                    diff_preview: None,
                 },
             }
         })
@@ -3195,6 +3488,7 @@ fn apply_chat_tools(
                 success: false,
                 message: "No workspace folder is attached to this chat.".to_string(),
                 content: None,
+                diff_preview: None,
             })
             .collect()
     };
@@ -3203,21 +3497,28 @@ fn apply_chat_tools(
         let result_lines: Vec<String> = tool_results
             .iter()
             .map(|r| {
-                let icon = if r.success { "✅" } else { "❌" };
+                let icon = if r.success { "✓" } else { "✗" };
                 let action_label = match r.action.as_str() {
+                    "patch_file" => "Patched",
                     "write_file" | "create_file" | "edit_file" => "Wrote",
                     "delete_file" => "Deleted",
                     "read_file" => "Read",
+                    "list_files" => "Listed",
+                    "search_code" => "Searched",
                     "run_command" => "Ran command in",
                     other => other,
                 };
-                format!("{icon} **{action_label}** `{}` — {}", r.path, r.message)
+                let mut line = format!("{icon} **{action_label}** `{}` — {}", r.path, r.message);
+                if let Some(diff) = r.diff_preview.as_deref() {
+                    line.push_str(&format!("\n\n```diff\n{diff}\n```"));
+                }
+                line
             })
             .collect();
         chat.messages.push(ChatMessage {
             id: Uuid::new_v4().to_string(),
             role: "tool".to_string(),
-            text: result_lines.join("\n"),
+            text: result_lines.join("\n\n"),
             created_at: Utc::now().to_rfc3339(),
             pinned: false,
             attachments: Vec::new(),
@@ -3228,6 +3529,137 @@ fn apply_chat_tools(
     .map_err(|error| error.to_string())?;
 
     read_snapshot(&app, &guard).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn read_workspace_file(folder_path: String, rel_path: String) -> Result<String, String> {
+    let root = Path::new(&folder_path);
+    if !root.is_dir() {
+        return Err(format!("Path is not a directory: {folder_path}"));
+    }
+    let resolved = resolve_safe_workspace_path(root, &rel_path)?;
+    fs::read_to_string(&resolved).map_err(|e| format!("Failed to read {rel_path}: {e}"))
+}
+
+#[tauri::command]
+fn write_workspace_file(
+    folder_path: String,
+    rel_path: String,
+    content: String,
+) -> Result<(), String> {
+    let root = Path::new(&folder_path);
+    if !root.is_dir() {
+        return Err(format!("Path is not a directory: {folder_path}"));
+    }
+    let resolved = resolve_safe_workspace_path(root, &rel_path)?;
+    if let Some(parent) = resolved.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {e}"))?;
+    }
+    fs::write(&resolved, content).map_err(|e| format!("Failed to write {rel_path}: {e}"))
+}
+
+#[tauri::command]
+fn create_workspace_file(
+    folder_path: String,
+    rel_path: String,
+    content: String,
+) -> Result<(), String> {
+    write_workspace_file(folder_path, rel_path, content)
+}
+
+#[tauri::command]
+fn delete_workspace_file(folder_path: String, rel_path: String) -> Result<(), String> {
+    let root = Path::new(&folder_path);
+    if !root.is_dir() {
+        return Err(format!("Path is not a directory: {folder_path}"));
+    }
+    let resolved = resolve_safe_workspace_path(root, &rel_path)?;
+    if resolved.is_dir() {
+        fs::remove_dir_all(&resolved).map_err(|e| format!("Failed to delete folder: {e}"))
+    } else {
+        fs::remove_file(&resolved).map_err(|e| format!("Failed to delete file: {e}"))
+    }
+}
+
+#[tauri::command]
+fn search_workspace_files(
+    folder_path: String,
+    query: String,
+) -> Result<Vec<WorkspaceSearchHit>, String> {
+    let root = Path::new(&folder_path);
+    if !root.is_dir() {
+        return Err(format!("Path is not a directory: {folder_path}"));
+    }
+    Ok(search_workspace_in_dir(root, &query, 120))
+}
+
+#[tauri::command]
+async fn run_workspace_command(
+    folder_path: String,
+    command: String,
+) -> Result<CommandOutput, String> {
+    let root = PathBuf::from(&folder_path);
+    if !root.is_dir() {
+        return Err(format!("Path is not a directory: {folder_path}"));
+    }
+    tauri::async_runtime::spawn_blocking(move || run_shell_in_dir(&root, &command))
+        .await
+        .map_err(|e| format!("Command worker failed: {e}"))?
+}
+
+#[tauri::command]
+fn get_workspace_git_status(folder_path: String) -> Result<WorkspaceGitStatus, String> {
+    let root = Path::new(&folder_path);
+    if !root.is_dir() {
+        return Err(format!("Path is not a directory: {folder_path}"));
+    }
+    let branch_out = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(root)
+        .output();
+    let Ok(branch_res) = branch_out else {
+        return Ok(WorkspaceGitStatus {
+            is_repo: false,
+            branch: String::new(),
+            status_lines: Vec::new(),
+            diff: String::new(),
+        });
+    };
+    if !branch_res.status.success() {
+        return Ok(WorkspaceGitStatus {
+            is_repo: false,
+            branch: String::new(),
+            status_lines: Vec::new(),
+            diff: String::new(),
+        });
+    }
+    let branch = String::from_utf8_lossy(&branch_res.stdout)
+        .trim()
+        .to_string();
+    let status_out = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(root)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let status_lines = status_out
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let diff = Command::new("git")
+        .args(["diff", "--no-color"])
+        .current_dir(root)
+        .output()
+        .map(|o| safe_truncate_chars(&String::from_utf8_lossy(&o.stdout), 24_000))
+        .unwrap_or_default();
+    Ok(WorkspaceGitStatus {
+        is_repo: true,
+        branch,
+        status_lines,
+        diff,
+    })
 }
 
 #[tauri::command]
@@ -3369,8 +3801,17 @@ async fn generate_image_from_chat(
     state: State<'_, AppSession>,
     chat_id: String,
     prompt: String,
+    options: Option<MediaGenerationOptions>,
 ) -> Result<AppSnapshot, String> {
-    generate_media_from_chat(app, state, chat_id, prompt, "image").await
+    generate_media_from_chat(
+        app,
+        state,
+        chat_id,
+        prompt,
+        "image",
+        options.unwrap_or_default(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3379,8 +3820,80 @@ async fn generate_video_from_chat(
     state: State<'_, AppSession>,
     chat_id: String,
     prompt: String,
+    options: Option<MediaGenerationOptions>,
 ) -> Result<AppSnapshot, String> {
-    generate_media_from_chat(app, state, chat_id, prompt, "video").await
+    generate_media_from_chat(
+        app,
+        state,
+        chat_id,
+        prompt,
+        "video",
+        options.unwrap_or_default(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn generate_audio_from_chat(
+    app: AppHandle,
+    state: State<'_, AppSession>,
+    chat_id: String,
+    prompt: String,
+    options: Option<MediaGenerationOptions>,
+) -> Result<AppSnapshot, String> {
+    generate_media_from_chat(
+        app,
+        state,
+        chat_id,
+        prompt,
+        "audio",
+        options.unwrap_or_default(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn generate_media_studio(
+    app: AppHandle,
+    state: State<'_, AppSession>,
+    chat_id: String,
+    kind: String,
+    prompt: String,
+    options: Option<MediaGenerationOptions>,
+) -> Result<AppSnapshot, String> {
+    let static_kind: &'static str = match kind.trim().to_ascii_lowercase().as_str() {
+        "video" => "video",
+        "audio" => "audio",
+        _ => "image",
+    };
+    generate_media_from_chat(
+        app,
+        state,
+        chat_id,
+        prompt,
+        static_kind,
+        options.unwrap_or_default(),
+    )
+    .await
+}
+
+#[tauri::command]
+fn delete_media_asset(
+    app: AppHandle,
+    state: State<'_, AppSession>,
+    chat_id: String,
+    message_id: String,
+    asset_id: String,
+) -> Result<AppSnapshot, String> {
+    let guard = require_unlocked(&state).map_err(|error| error.to_string())?;
+    persist_chat_update(&app, &guard, &chat_id, |chat| {
+        if let Some(msg) = chat.messages.iter_mut().find(|m| m.id == message_id) {
+            msg.attachments.retain(|a| a.id != asset_id);
+        }
+        chat.updated_at = Utc::now().to_rfc3339();
+    })
+    .map_err(|error| error.to_string())?;
+    read_snapshot(&app, &guard).map_err(|error| error.to_string())
 }
 
 struct ProviderMediaGenerationContext<'a> {
@@ -3391,7 +3904,9 @@ struct ProviderMediaGenerationContext<'a> {
     explicit_request: &'a str,
     kind: &'static str,
     chat_id: &'a str,
-    output_path: &'a Path,
+    output_dir: &'a Path,
+    job_id: &'a str,
+    options: &'a MediaGenerationOptions,
 }
 
 async fn run_provider_media_generation(
@@ -3399,55 +3914,75 @@ async fn run_provider_media_generation(
     ctx: ProviderMediaGenerationContext<'_>,
 ) -> Result<(PathBuf, String, String, Option<u64>), String> {
     if ctx.kind == "image" {
-        append_runtime_log(
-            ctx.worker_storage,
-            &format!(
-                "Using provider image generator: {} (gpt-image-1)",
-                provider.label()
-            ),
-        );
-        let image_bytes = generate_provider_image(
+        let (image_bytes, ext, model) = generate_provider_image(
             provider,
             ctx.secrets,
             ctx.config,
             ctx.explicit_request,
-            1024,
-            1024,
+            ctx.options,
         )
         .await
         .map_err(|error| error.to_string())?;
-        fs::write(ctx.output_path, image_bytes).map_err(|error| error.to_string())?;
+        let out_path = ctx
+            .output_dir
+            .join(format!("generated-image-{}.{ext}", ctx.job_id));
+        fs::write(&out_path, image_bytes).map_err(|error| error.to_string())?;
         append_runtime_log(
             ctx.worker_storage,
             &format!(
-                "Provider image generation completed: {}",
-                ctx.output_path.to_string_lossy()
+                "Provider image generation completed ({} · {}): {}",
+                provider.label(),
+                model,
+                out_path.to_string_lossy()
             ),
         );
         Ok((
-            ctx.output_path.to_path_buf(),
-            format!("{} GPT Image", provider.label()),
-            format!("provider:{}:gpt-image-1", provider.id()),
+            out_path,
+            format!("{} {model}", provider.label()),
+            format!("provider:{}:{model}", provider.id()),
             None,
         ))
-    } else {
+    } else if ctx.kind == "audio" {
+        let (audio_bytes, ext, model) = generate_provider_audio(
+            provider,
+            ctx.secrets,
+            ctx.config,
+            ctx.explicit_request,
+            ctx.options,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let out_path = ctx
+            .output_dir
+            .join(format!("generated-audio-{}.{ext}", ctx.job_id));
+        fs::write(&out_path, audio_bytes).map_err(|error| error.to_string())?;
         append_runtime_log(
             ctx.worker_storage,
             &format!(
-                "Using provider video generator: {} (sora-2)",
-                provider.label()
+                "Provider audio generation completed ({} · {}): {}",
+                provider.label(),
+                model,
+                out_path.to_string_lossy()
             ),
         );
+        Ok((
+            out_path,
+            format!("{} {model}", provider.label()),
+            format!("provider:{}:{model}", provider.id()),
+            None,
+        ))
+    } else {
         let progress_started = std::time::Instant::now();
         let progress_app = ctx.app.clone();
         let progress_chat_id = ctx.chat_id.to_string();
         let progress_kind = ctx.kind.to_string();
         let progress_provider = provider.label().to_string();
-        let video_bytes = generate_provider_video(
+        let (video_bytes, ext, model) = generate_provider_video(
             provider,
             ctx.secrets,
             ctx.config,
             ctx.explicit_request,
+            ctx.options,
             move |status, progress| {
                 let _ = progress_app.emit(
                     "media-generation-progress",
@@ -3464,18 +3999,23 @@ async fn run_provider_media_generation(
         )
         .await
         .map_err(|error| error.to_string())?;
-        fs::write(ctx.output_path, video_bytes).map_err(|error| error.to_string())?;
+        let out_path = ctx
+            .output_dir
+            .join(format!("generated-video-{}.{ext}", ctx.job_id));
+        fs::write(&out_path, video_bytes).map_err(|error| error.to_string())?;
         append_runtime_log(
             ctx.worker_storage,
             &format!(
-                "Provider video generation completed: {}",
-                ctx.output_path.to_string_lossy()
+                "Provider video generation completed ({} · {}): {}",
+                provider.label(),
+                model,
+                out_path.to_string_lossy()
             ),
         );
         Ok((
-            ctx.output_path.to_path_buf(),
-            format!("{} Sora", provider.label()),
-            format!("provider:{}:sora-2", provider.id()),
+            out_path,
+            format!("{} {model}", provider.label()),
+            format!("provider:{}:{model}", provider.id()),
             None,
         ))
     }
@@ -3487,6 +4027,7 @@ async fn generate_media_from_chat(
     chat_id: String,
     prompt: String,
     kind: &'static str,
+    options: MediaGenerationOptions,
 ) -> Result<AppSnapshot, String> {
     let (master_key, username, active_chat_id) = {
         let guard = require_unlocked(&state).map_err(|error| error.to_string())?;
@@ -3531,6 +4072,8 @@ async fn generate_media_from_chat(
             active_chat.settings.video_model_id.as_deref(),
         )
         .cloned()
+    } else if kind == "audio" {
+        resolve_media_model(&snapshot.audio_models, None).cloned()
     } else {
         resolve_media_model(
             &snapshot.image_models,
@@ -3539,11 +4082,11 @@ async fn generate_media_from_chat(
         .cloned()
     };
 
-    let runtime_dir =
-        storage
-            .resolved
-            .runtimes_dir
-            .join(if kind == "video" { "Video" } else { "Image" });
+    let runtime_dir = storage.resolved.runtimes_dir.join(match kind {
+        "video" => "Video",
+        "audio" => "Audio",
+        _ => "Image",
+    });
     let runtime_path = find_runtime_executable(kind, &runtime_dir);
 
     let explicit_request = extract_media_request(&prompt);
@@ -3555,41 +4098,66 @@ async fn generate_media_from_chat(
     fs::create_dir_all(&media_jobs_dir).map_err(|error| error.to_string())?;
     let job_path = media_jobs_dir.join(format!("{job_id}.json"));
     let result_path = media_jobs_dir.join(format!("{job_id}.result.json"));
-    let output_dir = if kind == "video" {
-        storage.resolved.videos_dir.clone()
-    } else {
-        storage.resolved.images_dir.clone()
+    let output_dir = match kind {
+        "video" => storage.resolved.videos_dir.clone(),
+        "audio" => storage.resolved.audio_dir.clone(),
+        _ => storage.resolved.images_dir.clone(),
     };
     fs::create_dir_all(&output_dir).map_err(|error| error.to_string())?;
-    let local_output_extension = if kind == "video" { "webm" } else { "png" };
-    let provider_output_extension = if kind == "video" { "mp4" } else { "png" };
+    let local_output_extension = match kind {
+        "video" => "webm",
+        "audio" => "mp3",
+        _ => "png",
+    };
     let local_output_path_hint = output_dir.join(format!(
         "generated-{kind}-{job_id}.{local_output_extension}"
-    ));
-    let provider_output_path_hint = output_dir.join(format!(
-        "generated-{kind}-{job_id}.{provider_output_extension}"
     ));
     let seed = rand::random::<u64>();
 
     let worker_storage = AppStorage::new(storage.resolved.clone());
     let local_generation = selected_model.clone().zip(runtime_path.clone());
     let provider_generation = if snapshot.config.privacy.remote_providers {
-        if kind == "image" {
-            preferred_image_provider(&provider_secrets)
+        if let Some(pid) = options.provider_id.as_deref() {
+            ProviderKind::from_id(pid)
+        } else if kind == "image" {
+            preferred_image_provider(&provider_secrets, &snapshot.config.providers)
         } else if kind == "video" {
-            preferred_video_provider(&provider_secrets)
+            preferred_video_provider(&provider_secrets, &snapshot.config.providers)
+        } else if kind == "audio" {
+            preferred_audio_provider(&provider_secrets, &snapshot.config.providers)
         } else {
             None
         }
     } else {
         None
     };
+    let force_provider = options
+        .provider_id
+        .as_deref()
+        .is_some()
+        .then_some(provider_generation)
+        .flatten();
 
-    let (generated_path, generated_label, model_used, seed_used) = if let Some((
-        selected_model,
-        runtime_path,
-    )) = local_generation
+    let (generated_path, generated_label, model_used, seed_used) = if let Some(provider) =
+        force_provider
     {
+        run_provider_media_generation(
+            provider,
+            ProviderMediaGenerationContext {
+                app: &app,
+                worker_storage: &worker_storage,
+                secrets: &provider_secrets,
+                config: snapshot.config.providers.get(provider.id()),
+                explicit_request: &explicit_request,
+                kind,
+                chat_id: &chat_id,
+                output_dir: &output_dir,
+                job_id: &job_id,
+                options: &options,
+            },
+        )
+        .await?
+    } else if let Some((selected_model, runtime_path)) = local_generation {
         let job = MediaGenerationJob {
             id: job_id.clone(),
             kind: kind.to_string(),
@@ -3668,7 +4236,9 @@ async fn generate_media_from_chat(
                             explicit_request: &explicit_request,
                             kind,
                             chat_id: &chat_id,
-                            output_path: &provider_output_path_hint,
+                            output_dir: &output_dir,
+                            job_id: &job_id,
+                            options: &options,
                         },
                     )
                     .await
@@ -3693,21 +4263,22 @@ async fn generate_media_from_chat(
                 explicit_request: &explicit_request,
                 kind,
                 chat_id: &chat_id,
-                output_path: &provider_output_path_hint,
+                output_dir: &output_dir,
+                job_id: &job_id,
+                options: &options,
             },
         )
         .await?
     } else {
         if selected_model.is_none() {
             return Err(format!(
-                "No {} model is selected or available. Add a compatible model and rescan.",
-                kind
+                "No {kind} model or API provider is available. Configure an API provider in Providers, or add a local {kind} model and runtime."
             ));
         }
         Err(format!(
-                "No local {kind} runtime was found in {}. Add a compatible executable that can read AI_CHAT_JOB_PATH and write the generated file into AI_CHAT_OUTPUT_DIR, then rescan.",
-                runtime_dir.to_string_lossy()
-            ))?
+            "No local {kind} runtime was found in {}. Add a compatible runtime or enable an API provider in Providers.",
+            runtime_dir.to_string_lossy()
+        ))?
     };
     let file_name = generated_path
         .file_name()
@@ -4285,10 +4856,14 @@ fn get_diagnostics(
     let (config, storage) = app_storage(&app).map_err(|error| error.to_string())?;
     let (chat_models, image_models, video_models) =
         storage.scan_models().map_err(|error| error.to_string())?;
+    let audio_models = storage
+        .scan_audio_models()
+        .map_err(|error| error.to_string())?;
     let mut all_models = Vec::new();
     all_models.extend(chat_models);
     all_models.extend(image_models);
     all_models.extend(video_models);
+    all_models.extend(audio_models);
     let runtimes = storage.scan_runtimes().map_err(|error| error.to_string())?;
     Ok(storage.diagnostics(&all_models, &runtimes, config.limits.max_repo_file_size_mb))
 }
@@ -4324,6 +4899,9 @@ pub fn run() {
             build_media_prompt_from_chat,
             generate_image_from_chat,
             generate_video_from_chat,
+            generate_audio_from_chat,
+            generate_media_studio,
+            delete_media_asset,
             list_backups,
             create_backup,
             rescan_models,
@@ -4334,9 +4912,135 @@ pub fn run() {
             set_chat_folder,
             clear_chat_folder,
             read_chat_folder,
+            read_workspace_file,
+            write_workspace_file,
+            create_workspace_file,
+            delete_workspace_file,
+            search_workspace_files,
+            run_workspace_command,
+            get_workspace_git_status,
             apply_chat_tools,
             continue_chat
         ])
         .run(tauri::generate_context!())
         .expect("error while running AI Chat application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn safe_truncate_chars_handles_multibyte_utf8() {
+        let sample = "hello 🚀 world café";
+        let out = safe_truncate_chars(sample, 8);
+        assert!(out.starts_with("hello 🚀"));
+        assert_eq!(safe_truncate_chars("abc", 10), "abc");
+    }
+
+    #[test]
+    fn resolve_safe_workspace_path_blocks_traversal_and_absolute_paths() {
+        let root = std::env::temp_dir().join(format!("aichat-path-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("src")).expect("create temp workspace");
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write file");
+
+        assert!(resolve_safe_workspace_path(&root, "src/main.rs").is_ok());
+        assert!(resolve_safe_workspace_path(&root, "src/new_file.rs").is_ok());
+        assert!(resolve_safe_workspace_path(&root, "../escape.txt").is_err());
+        assert!(resolve_safe_workspace_path(&root, "src/../../escape.txt").is_err());
+        assert!(resolve_safe_workspace_path(&root, "/etc/passwd").is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_tool_calls_extracts_patch_file_search_and_replace() {
+        let response = r#"I will patch the greeting.
+<tool_call>
+<action>patch_file</action>
+<path>src/lib.rs</path>
+<search>
+    let name = "world";
+</search>
+<replace>
+    let name = "ai-chat";
+</replace>
+</tool_call>
+Done."#;
+        let (cleaned, calls) = parse_tool_calls(response);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].action, "patch_file");
+        assert_eq!(calls[0].path, "src/lib.rs");
+        assert!(calls[0]
+            .search
+            .as_deref()
+            .unwrap_or_default()
+            .contains("let name = \"world\";"));
+        assert!(calls[0]
+            .replace
+            .as_deref()
+            .unwrap_or_default()
+            .contains("let name = \"ai-chat\";"));
+        assert!(cleaned.contains("I will patch the greeting."));
+        assert!(!cleaned.contains("<tool_call>"));
+    }
+
+    #[test]
+    fn execute_tool_calls_patches_files_and_searches_code() {
+        let root = std::env::temp_dir().join(format!("aichat-tool-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("src")).expect("create temp workspace");
+        fs::write(
+            root.join("src/app.ts"),
+            "export const greeting = \"hello\";\nexport const version = 1;\n",
+        )
+        .expect("seed file");
+
+        let patch_call = ToolCall {
+            action: "patch_file".to_string(),
+            path: "src/app.ts".to_string(),
+            content: None,
+            search: Some("export const greeting = \"hello\";".to_string()),
+            replace: Some("export const greeting = \"hi\";".to_string()),
+        };
+        let missing_call = ToolCall {
+            action: "patch_file".to_string(),
+            path: "src/app.ts".to_string(),
+            content: None,
+            search: Some("DOES_NOT_EXIST".to_string()),
+            replace: Some("nope".to_string()),
+        };
+        let search_call = ToolCall {
+            action: "search_code".to_string(),
+            path: ".".to_string(),
+            content: Some("version".to_string()),
+            search: None,
+            replace: None,
+        };
+
+        let results = execute_tool_calls(&root, &[patch_call, missing_call, search_call]);
+        assert_eq!(results.len(), 3);
+        assert!(
+            results[0].success,
+            "patch should succeed: {}",
+            results[0].message
+        );
+        assert!(results[0]
+            .diff_preview
+            .as_deref()
+            .unwrap_or_default()
+            .contains("+export const greeting = \"hi\";"));
+        assert!(!results[1].success, "missing search block must fail");
+        assert!(results[2].success, "search_code should succeed");
+        assert!(results[2]
+            .content
+            .as_deref()
+            .unwrap_or_default()
+            .contains("src/app.ts:2"));
+
+        let updated = fs::read_to_string(root.join("src/app.ts")).expect("read patched file");
+        assert!(updated.contains("export const greeting = \"hi\";"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

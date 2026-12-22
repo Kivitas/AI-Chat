@@ -1,7 +1,8 @@
 import {
   Archive,
   ChevronRight,
-  Image,
+  Clapperboard,
+  Code2,
   KeyRound,
   MessageSquare,
   PanelLeftClose,
@@ -18,9 +19,10 @@ import { chatPreview, fmtShortDate, groupChatsByDate } from "../lib/utils";
 
 const NAV_VIEWS: Array<{ id: ViewId; label: string; icon: ReactNode }> = [
   { id: "chat", label: "Chat", icon: <MessageSquare size={15} /> },
+  { id: "code", label: "Code", icon: <Code2 size={15} /> },
+  { id: "studio", label: "Studio", icon: <Clapperboard size={15} /> },
   { id: "providers", label: "Providers", icon: <KeyRound size={15} /> },
   { id: "models", label: "Models", icon: <Wrench size={15} /> },
-  { id: "gallery", label: "Gallery", icon: <Image size={15} /> },
   { id: "settings", label: "Settings", icon: <Settings size={15} /> },
   { id: "backups", label: "Backups", icon: <Archive size={15} /> },
   { id: "diagnostics", label: "Diagnostics", icon: <Sparkles size={15} /> },

@@ -12,13 +12,17 @@ import type {
   BackupResult,
   ChatMessage,
   ChatSettingsUpdatePayload,
+  CommandOutput,
   DiagnosticsReport,
   FolderContext,
+  MediaGenerationOptions,
   MediaPromptPreview,
   ProviderModelInfo,
   ProviderTestResult,
   SettingsUpdatePayload,
   SetupPayload,
+  WorkspaceGitStatus,
+  WorkspaceSearchHit,
 } from "../types";
 
 
@@ -118,12 +122,46 @@ export const backend = {
     return invoke("build_media_prompt_from_chat", { chatId, userPrompt });
   },
 
-  generateImageFromChat(chatId: string, prompt: string): Promise<AppSnapshot> {
-    return invoke("generate_image_from_chat", { chatId, prompt });
+  generateImageFromChat(
+    chatId: string,
+    prompt: string,
+    options?: MediaGenerationOptions | null,
+  ): Promise<AppSnapshot> {
+    return invoke("generate_image_from_chat", { chatId, prompt, options: options ?? null });
   },
 
-  generateVideoFromChat(chatId: string, prompt: string): Promise<AppSnapshot> {
-    return invoke("generate_video_from_chat", { chatId, prompt });
+  generateVideoFromChat(
+    chatId: string,
+    prompt: string,
+    options?: MediaGenerationOptions | null,
+  ): Promise<AppSnapshot> {
+    return invoke("generate_video_from_chat", { chatId, prompt, options: options ?? null });
+  },
+
+  generateAudioFromChat(
+    chatId: string,
+    prompt: string,
+    options?: MediaGenerationOptions | null,
+  ): Promise<AppSnapshot> {
+    return invoke("generate_audio_from_chat", { chatId, prompt, options: options ?? null });
+  },
+
+  generateMediaStudio(
+    kind: "image" | "video" | "audio",
+    prompt: string,
+    chatId?: string | null,
+    options?: MediaGenerationOptions | null,
+  ): Promise<AppSnapshot> {
+    return invoke("generate_media_studio", {
+      kind,
+      prompt,
+      chatId: chatId ?? null,
+      options: options ?? null,
+    });
+  },
+
+  deleteMediaAsset(chatId: string, messageId: string, assetId: string): Promise<AppSnapshot> {
+    return invoke("delete_media_asset", { chatId, messageId, assetId });
   },
 
   // ── Models & Providers ────────────────────────────────────────────────────
@@ -190,6 +228,34 @@ export const backend = {
   /** Scan a folder and return its file tree + contents for the workspace panel. */
   readChatFolder(folderPath: string): Promise<FolderContext> {
     return invoke("read_chat_folder", { folderPath });
+  },
+
+  readWorkspaceFile(folderPath: string, relPath: string): Promise<string> {
+    return invoke("read_workspace_file", { folderPath, relPath });
+  },
+
+  writeWorkspaceFile(folderPath: string, relPath: string, content: string): Promise<string> {
+    return invoke("write_workspace_file", { folderPath, relPath, content });
+  },
+
+  createWorkspaceFile(folderPath: string, relPath: string, content: string): Promise<void> {
+    return invoke("create_workspace_file", { folderPath, relPath, content });
+  },
+
+  deleteWorkspaceFile(folderPath: string, relPath: string): Promise<void> {
+    return invoke("delete_workspace_file", { folderPath, relPath });
+  },
+
+  searchWorkspaceFiles(folderPath: string, query: string): Promise<WorkspaceSearchHit[]> {
+    return invoke("search_workspace_files", { folderPath, query });
+  },
+
+  runWorkspaceCommand(folderPath: string, command: string): Promise<CommandOutput> {
+    return invoke("run_workspace_command", { folderPath, command });
+  },
+
+  getWorkspaceGitStatus(folderPath: string): Promise<WorkspaceGitStatus> {
+    return invoke("get_workspace_git_status", { folderPath });
   },
 
   /** Apply tool calls embedded in an assistant message to the workspace folder. */

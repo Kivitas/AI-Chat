@@ -109,10 +109,16 @@ Put video model files here:
 Data/VideoModels/
 ```
 
+Put audio/TTS model files here:
+
+```text
+Data/AudioModels/
+```
+
 Supported model file extensions include:
 
 ```text
-.gguf, .safetensors, .ckpt, .onnx, .pt, .pth
+.gguf, .safetensors, .ckpt, .onnx, .pt, .pth, .bin
 ```
 
 Do not upload model files to normal source commits. They are usually too large and are intentionally ignored.
@@ -149,6 +155,20 @@ Recognized Windows video runtime name:
 
 ```text
 video-runtime.exe
+```
+
+For audio/TTS generation runtimes, put the audio runtime executable here:
+
+```text
+Runtimes/Audio/
+```
+
+Recognized audio runtime names include:
+
+```text
+audio-runtime.exe
+piper.exe
+kokoro.exe
 ```
 
 Runtime binaries should not be committed in normal source commits. Keep only the `.gitkeep` placeholder folders in Git.

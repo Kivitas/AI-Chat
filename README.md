@@ -30,11 +30,24 @@ Built with **Tauri v2**, **React**, **TypeScript**, and **Rust**. Chats and API 
   - Reasoning-model support (automatically omits `temperature` for OpenAI reasoning models and wraps reasoning deltas in collapsible `<think>` blocks).
   - Cooperative streaming cancellation via SSE.
 
+- **Code Mode (Claude Code / Codex-style IDE)**
+  - 3-pane workspace with **Files** tree (create/open/delete), **Search** across files, and **Git** branch/status/unified diff viewer.
+  - Multi-tab editor with line numbers, dirty indicator, and `Ctrl/Cmd+S` save.
+  - Collapsible integrated **Terminal** with exit code badges, stdout/stderr history, and one-click **Ask AI to fix** on failures.
+  - Coding Agent chat powered by any configured local or cloud model, with slash presets (`/fix`, `/explain`, `/test`, `/refactor`, `/review`), reviewable **diff preview cards** (`patch_file`, `write_file`, `create_file`, `delete_file`, `read_file`, `list_files`, `search_code`), and **Ask before apply** vs **Auto-apply loop** mode.
+  - Strict workspace path sanitization (`resolve_safe_workspace_path`) blocking absolute paths, `..` traversal, and symlink escapes.
+
+- **Media Studio (Images, Videos & Audio/TTS)**
+  - Dedicated **Studio** view with **Image**, **Video**, **Audio (TTS)**, and **Gallery** tabs.
+  - **Images**: OpenAI (`gpt-image-1`), Google Gemini Imagen (`imagen-3.0-generate-002`), Custom endpoints, or local runtimes — configurable size, quality, and format (`png`/`jpeg`/`webp`).
+  - **Videos**: OpenAI Sora (`sora-2`), Custom endpoints, or local runtimes — configurable resolution and duration.
+  - **Audio (TTS)**: OpenAI (`gpt-4o-mini-tts`, `tts-1`, `tts-1-hd`), Custom endpoints, or local `piper`/`kokoro` runtimes — 10 selectable voices, format (`mp3`/`wav`/`opus`/`flac`/`aac`), and speed control (`0.5×–2.0×`).
+  - Upgraded **Gallery** with kind filters, search, inline audio/video players, full-screen **Lightbox** preview, copy prompt, download, and delete actions.
+
 - **Local-First Models & Workspace Tools**
   - Runs local `.gguf` chat models through isolated `llama-cli` execution.
   - Attach a workspace folder per chat (or globally) to browse files and apply agentic `<tool_call>` edits.
-  - Optional local image/video runtimes or OpenAI GPT Image / Sora generation.
-  - Built-in gallery, encrypted backups, and diagnostics with live throughput/latency charts.
+  - Encrypted backups and diagnostics with live throughput/latency charts.
 
 ## Folder Layout
 
@@ -49,10 +62,14 @@ AI Chat/
 |   |-- Models/
 |   |-- ImageModels/
 |   |-- VideoModels/
+|   |-- AudioModels/
 |   |-- Chats/
 |   |-- Profiles/
 |   |-- Characters/
 |   |-- Media/
+|   |   |-- Images/
+|   |   |-- Videos/
+|   |   `-- Audio/
 |   |-- Config/
 |   |-- Presets/
 |   |-- Backups/
@@ -60,13 +77,14 @@ AI Chat/
 |-- Runtimes/
 |   |-- Chat/
 |   |-- Image/
-|   `-- Video/
+|   |-- Video/
+|   `-- Audio/
 `-- README.md
 ```
 
 - `Data/Models/` — scanned recursively for chat `.gguf` files.
 - `Runtimes/Chat/` — place `llama-cli.exe` (Windows) or `llama-cli` (Linux/macOS) here.
-- `Runtimes/Image/` and `Runtimes/Video/` — optional local media runtimes paired with `Data/ImageModels/` and `Data/VideoModels/`.
+- `Runtimes/Image/`, `Runtimes/Video/`, and `Runtimes/Audio/` — optional local media runtimes paired with `Data/ImageModels/`, `Data/VideoModels/`, and `Data/AudioModels/`.
 
 ## Providers & Model Selection
 

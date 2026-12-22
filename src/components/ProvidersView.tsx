@@ -337,6 +337,7 @@ export function ProvidersView({
                       <span className={`status-pill ${badgeState}`}>{badgeLabel}</span>
                       {status.supportsImageGen && <span className="cap-pill">Image</span>}
                       {status.supportsVideoGen && <span className="cap-pill">Video</span>}
+                      {status.supportsAudioGen && <span className="cap-pill">Audio</span>}
                     </div>
                     <span className="provider-card-desc">{status.description}</span>
                   </div>

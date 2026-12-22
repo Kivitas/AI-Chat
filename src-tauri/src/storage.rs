@@ -367,6 +367,8 @@ impl AppStorage {
             .unwrap_or_else(|| {
                 if kind == "video" {
                     "webm"
+                } else if kind == "audio" {
+                    "mp3"
                 } else if kind == "file" {
                     "bin"
                 } else {
@@ -375,6 +377,8 @@ impl AppStorage {
             });
         let target_dir = if kind == "video" {
             self.resolved.videos_dir.clone()
+        } else if kind == "audio" {
+            self.resolved.audio_dir.clone()
         } else if kind == "file" {
             self.resolved.media_dir.join("Files")
         } else {
@@ -406,13 +410,23 @@ impl AppStorage {
     ) -> AppResult<String> {
         let target_dir = if kind == "video" {
             self.resolved.videos_dir.clone()
+        } else if kind == "audio" {
+            self.resolved.audio_dir.clone()
         } else {
             self.resolved.images_dir.clone()
         };
         let extension = source_path
             .extension()
             .and_then(|ext| ext.to_str())
-            .unwrap_or_else(|| if kind == "video" { "webm" } else { "png" });
+            .unwrap_or_else(|| {
+                if kind == "video" {
+                    "mp4"
+                } else if kind == "audio" {
+                    "mp3"
+                } else {
+                    "png"
+                }
+            });
         let file_name = format!("{prefix}-{}.{}", Uuid::new_v4(), extension);
         let destination = target_dir.join(file_name);
         fs::create_dir_all(&target_dir)?;
@@ -495,11 +509,20 @@ impl AppStorage {
         ))
     }
 
+    pub fn scan_audio_models(&self) -> AppResult<Vec<ModelRecord>> {
+        scan_model_dir(
+            &self.resolved.audio_models_dir,
+            "audio",
+            &["onnx", "pt", "pth", "safetensors", "ckpt", "bin", "gguf"],
+        )
+    }
+
     pub fn scan_runtimes(&self) -> AppResult<Vec<RuntimeRecord>> {
         let runtimes = [
             ("chat", self.resolved.runtimes_dir.join("Chat")),
             ("image", self.resolved.runtimes_dir.join("Image")),
             ("video", self.resolved.runtimes_dir.join("Video")),
+            ("audio", self.resolved.runtimes_dir.join("Audio")),
         ];
 
         let mut records = Vec::new();
@@ -517,16 +540,16 @@ impl AppStorage {
                 } else if kind == "chat" {
                     "Add llama-cli.exe here to run GGUF models. In-process GGUF is disabled to prevent app closes.".to_string()
                 } else if available {
-                    if kind == "image" {
-                        "Compatible local image runtime detected. The executable should read the media job JSON or AI_CHAT_* environment variables and write an image file into the output directory.".to_string()
-                    } else {
-                        "Compatible local video runtime detected. The executable should read the media job JSON or AI_CHAT_* environment variables and write a video file into the output directory.".to_string()
+                    match kind {
+                        "image" => "Compatible local image runtime detected. Outputs are imported into Data/Media/Images.".to_string(),
+                        "audio" => "Compatible local audio/TTS runtime detected. Outputs are imported into Data/Media/Audio.".to_string(),
+                        _ => "Compatible local video runtime detected. Outputs are imported into Data/Media/Videos.".to_string(),
                     }
                 } else {
-                    if kind == "image" {
-                        "Add a compatible image runtime executable here. The app will pass a job JSON and output directory, then import the generated file back into Data/Media/Images.".to_string()
-                    } else {
-                        "Add a compatible video runtime executable here. The app will pass a job JSON and output directory, then import the generated file back into Data/Media/Videos.".to_string()
+                    match kind {
+                        "image" => "Add a compatible image runtime executable here. Outputs are imported into Data/Media/Images.".to_string(),
+                        "audio" => "Add a compatible local TTS/audio runtime (e.g. piper or audio-runtime) here. Outputs are imported into Data/Media/Audio.".to_string(),
+                        _ => "Add a compatible video runtime executable here. Outputs are imported into Data/Media/Videos.".to_string(),
                     }
                 },
             });
@@ -749,6 +772,14 @@ fn runtime_executable_exists(kind: &str, path: &Path) -> bool {
             "comfy-portable",
         ],
         "video" => &["video-runtime.exe", "video-runtime"],
+        "audio" => &[
+            "audio-runtime.exe",
+            "audio-runtime",
+            "piper.exe",
+            "piper",
+            "kokoro.exe",
+            "kokoro",
+        ],
         _ => &[],
     };
 

@@ -10,11 +10,15 @@ pub struct PathConfig {
     pub models_dir: String,
     pub image_models_dir: String,
     pub video_models_dir: String,
+    #[serde(default)]
+    pub audio_models_dir: Option<String>,
     pub characters_dir: String,
     pub chats_dir: String,
     pub media_dir: String,
     pub images_dir: String,
     pub videos_dir: String,
+    #[serde(default)]
+    pub audio_dir: Option<String>,
     pub thumbnails_dir: String,
     pub config_dir: String,
     pub profiles_dir: String,
@@ -208,6 +212,8 @@ pub struct ProviderStatusRecord {
     pub note: String,
     pub supports_image_gen: bool,
     pub supports_video_gen: bool,
+    #[serde(default)]
+    pub supports_audio_gen: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,12 +303,58 @@ pub struct FolderContext {
 
 // ── Agentic tool-call types ───────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MediaGenerationOptions {
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub size: Option<String>,
+    pub quality: Option<String>,
+    pub format: Option<String>,
+    pub voice: Option<String>,
+    pub speed: Option<f32>,
+    pub duration_seconds: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchHit {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitStatus {
+    pub is_repo: bool,
+    pub branch: String,
+    pub status_lines: Vec<String>,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandOutput {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     pub action: String,
     pub path: String,
     pub content: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub replace: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +365,8 @@ pub struct ToolCallResult {
     pub success: bool,
     pub message: String,
     pub content: Option<String>,
+    #[serde(default)]
+    pub diff_preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,6 +399,8 @@ pub struct AppSnapshot {
     pub chat_models: Vec<ModelRecord>,
     pub image_models: Vec<ModelRecord>,
     pub video_models: Vec<ModelRecord>,
+    #[serde(default)]
+    pub audio_models: Vec<ModelRecord>,
     pub providers: Vec<ProviderStatusRecord>,
     pub runtimes: Vec<RuntimeRecord>,
 }

@@ -7,6 +7,7 @@ import {
   Send,
   Sparkles,
   Square,
+  Volume2,
   X,
 } from "lucide-react";
 import type { ChangeEvent, KeyboardEvent } from "react";
@@ -39,6 +40,7 @@ interface ComposerProps {
   genPrompt: string;
   canGenerateImage: boolean;
   canGenerateVideo: boolean;
+  canGenerateAudio: boolean;
   inputTokens: number;
   showPerformance: boolean;
   lastStats: GenerationStats | null;
@@ -53,7 +55,7 @@ interface ComposerProps {
   onToggleWorkspacePanel: () => void;
   onToggleGen: () => void;
   onGenPromptChange: (value: string) => void;
-  onGenerateMedia: (kind: "image" | "video") => void;
+  onGenerateMedia: (kind: "image" | "video" | "audio") => void;
 }
 
 export function Composer({
@@ -75,6 +77,7 @@ export function Composer({
   genPrompt,
   canGenerateImage,
   canGenerateVideo,
+  canGenerateAudio,
   inputTokens,
   showPerformance,
   lastStats,
@@ -118,7 +121,7 @@ export function Composer({
         <div className="gen-row">
           <input
             autoFocus
-            placeholder="Describe an image or video to generate…"
+            placeholder="Describe an image, video, or speech text to generate…"
             value={genPrompt}
             onChange={(e) => onGenPromptChange(e.target.value)}
             onKeyDown={(e) => {
@@ -131,7 +134,7 @@ export function Composer({
           <button
             className="secondary-button compact"
             type="button"
-            title={canGenerateImage ? "Generate image" : "Add an image runtime/model or enable OpenAI key"}
+            title={canGenerateImage ? "Generate image" : "Add an image runtime/model or enable OpenAI/Gemini key"}
             disabled={!genPrompt.trim() || busy || !canGenerateImage}
             onClick={() => onGenerateMedia("image")}
           >
@@ -140,11 +143,20 @@ export function Composer({
           <button
             className="secondary-button compact"
             type="button"
-            title={canGenerateVideo ? "Generate video" : "Add a video runtime/model or enable OpenAI key with Sora"}
+            title={canGenerateVideo ? "Generate video" : "Add a video runtime/model or enable OpenAI key"}
             disabled={!genPrompt.trim() || busy || !canGenerateVideo}
             onClick={() => onGenerateMedia("video")}
           >
             <Film size={13} /> Video
+          </button>
+          <button
+            className="secondary-button compact"
+            type="button"
+            title={canGenerateAudio ? "Generate speech audio (TTS)" : "Add an audio runtime/model or enable OpenAI key"}
+            disabled={!genPrompt.trim() || busy || !canGenerateAudio}
+            onClick={() => onGenerateMedia("audio")}
+          >
+            <Volume2 size={13} /> Audio
           </button>
           <button className="icon-button compact" type="button" aria-label="Close media bar" onClick={onToggleGen}>
             <X size={13} />

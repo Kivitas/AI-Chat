@@ -99,5 +99,4 @@ AI Chat/
 2. Create your encrypted local account.
 3. For local GGUF chat: put `.gguf` models in `Data/Models/`, put `llama-cli.exe` in `Runtimes/Chat/`, and click Rescan.
 4. For cloud APIs or local servers (Ollama, LM Studio, Custom): open **Providers** in the sidebar, enable providers, add keys/base URLs, click **Test** and **Fetch models**, choose your default/pinned models, and save.
-
-
+5. Open **Code** for the 3-pane IDE (file explorer, search, Git diff, editor, terminal, and coding agent) or **Studio** to generate images, videos, and TTS audio.

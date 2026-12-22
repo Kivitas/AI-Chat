@@ -17,7 +17,8 @@ use serde_json::{json, Value};
 use crate::{
     error::{AppError, AppResult},
     models::{
-        ModelRecord, ProviderConfig, ProviderModelInfo, ProviderStatusRecord, ProviderTestResult,
+        MediaGenerationOptions, ModelRecord, ProviderConfig, ProviderModelInfo,
+        ProviderStatusRecord, ProviderTestResult,
     },
     storage::ProviderSecrets,
 };
@@ -234,11 +235,18 @@ impl ProviderKind {
     }
 
     pub fn supports_image_gen(self) -> bool {
-        self == ProviderKind::OpenAI
+        matches!(
+            self,
+            ProviderKind::OpenAI | ProviderKind::Gemini | ProviderKind::Custom
+        )
     }
 
     pub fn supports_video_gen(self) -> bool {
-        self == ProviderKind::OpenAI
+        matches!(self, ProviderKind::OpenAI | ProviderKind::Custom)
+    }
+
+    pub fn supports_audio_gen(self) -> bool {
+        matches!(self, ProviderKind::OpenAI | ProviderKind::Custom)
     }
 
     pub fn is_enabled(self, config: Option<&ProviderConfig>) -> bool {
@@ -396,6 +404,7 @@ impl ProviderKind {
             note,
             supports_image_gen: self.supports_image_gen(),
             supports_video_gen: self.supports_video_gen(),
+            supports_audio_gen: self.supports_audio_gen(),
         }
     }
 }
@@ -804,22 +813,50 @@ pub fn preferred_provider_kind(
     })
 }
 
-/// Returns the first provider that can generate images and has a saved API key.
-pub fn preferred_image_provider(secrets: &ProviderSecrets) -> Option<ProviderKind> {
-    if provider_key(secrets, ProviderKind::OpenAI).is_some() {
-        Some(ProviderKind::OpenAI)
-    } else {
-        None
-    }
+/// Returns the first provider that can generate images and is configured.
+pub fn preferred_image_provider(
+    secrets: &ProviderSecrets,
+    configs: &HashMap<String, ProviderConfig>,
+) -> Option<ProviderKind> {
+    [
+        ProviderKind::OpenAI,
+        ProviderKind::Gemini,
+        ProviderKind::Custom,
+    ]
+    .into_iter()
+    .find(|provider| {
+        let cfg = configs.get(provider.id());
+        provider.is_enabled(cfg)
+            && provider.is_configured(cfg, provider_key(secrets, *provider).is_some())
+    })
 }
 
-/// Returns the first provider that can generate videos and has a saved API key.
-pub fn preferred_video_provider(secrets: &ProviderSecrets) -> Option<ProviderKind> {
-    if provider_key(secrets, ProviderKind::OpenAI).is_some() {
-        Some(ProviderKind::OpenAI)
-    } else {
-        None
-    }
+/// Returns the first provider that can generate videos and is configured.
+pub fn preferred_video_provider(
+    secrets: &ProviderSecrets,
+    configs: &HashMap<String, ProviderConfig>,
+) -> Option<ProviderKind> {
+    [ProviderKind::OpenAI, ProviderKind::Custom]
+        .into_iter()
+        .find(|provider| {
+            let cfg = configs.get(provider.id());
+            provider.is_enabled(cfg)
+                && provider.is_configured(cfg, provider_key(secrets, *provider).is_some())
+        })
+}
+
+/// Returns the first provider that can generate audio/TTS and is configured.
+pub fn preferred_audio_provider(
+    secrets: &ProviderSecrets,
+    configs: &HashMap<String, ProviderConfig>,
+) -> Option<ProviderKind> {
+    [ProviderKind::OpenAI, ProviderKind::Custom]
+        .into_iter()
+        .find(|provider| {
+            let cfg = configs.get(provider.id());
+            provider.is_enabled(cfg)
+                && provider.is_configured(cfg, provider_key(secrets, *provider).is_some())
+        })
 }
 
 /// Build OpenAI-compatible multi-turn `messages` array.
@@ -1472,39 +1509,70 @@ pub async fn test_provider_connection(
     }
 }
 
-/// Generate an image via a cloud provider API and return the raw image bytes.
-/// Currently supports OpenAI GPT Image only; all other providers return an error.
+/// Generate an image via a cloud or OpenAI-compatible provider API.
+/// Returns `(raw_bytes, extension, model_used)`.
 pub async fn generate_provider_image(
     provider: ProviderKind,
     secrets: &ProviderSecrets,
     config: Option<&ProviderConfig>,
     prompt: &str,
-    width: u32,
-    height: u32,
-) -> AppResult<Vec<u8>> {
+    options: &MediaGenerationOptions,
+) -> AppResult<(Vec<u8>, String, String)> {
     match provider {
-        ProviderKind::OpenAI => {
-            let api_key = provider_key(secrets, provider)
-                .ok_or_else(|| provider_error(provider, "no API key is saved"))?;
+        ProviderKind::OpenAI | ProviderKind::Custom => {
+            let api_key = provider_key(secrets, provider);
+            if provider.requires_key() && api_key.is_none() {
+                return Err(provider_error(provider, "no API key is saved"));
+            }
             let base_url = provider.resolved_base_url(config);
-            let mut headers = HeaderMap::new();
-            headers.insert(AUTHORIZATION, header_value(&format!("Bearer {api_key}"))?);
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            let size = if width > height {
-                "1536x1024"
-            } else if height > width {
-                "1024x1536"
-            } else {
-                "1024x1024"
+            if base_url.is_empty() {
+                return Err(provider_error(provider, "base URL is not configured"));
+            }
+            let headers = build_auth_headers(provider, api_key)?;
+            let model = options
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("gpt-image-1")
+                .to_string();
+            let size = options
+                .size
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1024x1024");
+            let quality = options
+                .quality
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("medium");
+            let format = match options
+                .format
+                .as_deref()
+                .unwrap_or("png")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "jpeg" | "jpg" => "jpeg",
+                "webp" => "webp",
+                _ => "png",
             };
-            let body = serde_json::json!({
-                "model": "gpt-image-1",
+
+            let mut body = json!({
+                "model": model,
                 "prompt": prompt,
                 "n": 1,
                 "size": size,
-                "quality": "medium",
-                "output_format": "png"
             });
+            if provider == ProviderKind::OpenAI || model.starts_with("gpt-image") {
+                body["quality"] = json!(quality);
+                body["output_format"] = json!(format);
+            } else {
+                body["response_format"] = json!("b64_json");
+            }
+
             let response = post_json(
                 provider,
                 &format!("{base_url}/images/generations"),
@@ -1519,9 +1587,10 @@ pub async fn generate_provider_image(
                 .and_then(|item| item.get("b64_json"))
                 .and_then(|v| v.as_str())
             {
-                return STANDARD.decode(b64).map_err(|error| {
+                let bytes = STANDARD.decode(b64).map_err(|error| {
                     provider_error(provider, format!("failed to decode image bytes: {error}"))
-                });
+                })?;
+                return Ok((bytes, format.to_string(), model));
             }
 
             let url = response
@@ -1531,7 +1600,50 @@ pub async fn generate_provider_image(
                 .and_then(|item| item.get("url"))
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| provider_error(provider, "response did not include image data"))?;
-            get_bytes(provider, url, HeaderMap::new()).await
+            let bytes = get_bytes(provider, url, HeaderMap::new()).await?;
+            Ok((bytes, format.to_string(), model))
+        }
+        ProviderKind::Gemini => {
+            let api_key = provider_key(secrets, provider)
+                .ok_or_else(|| provider_error(provider, "no API key is saved"))?;
+            let base_url = provider.resolved_base_url(config);
+            let headers = build_auth_headers(provider, Some(api_key))?;
+            let model = options
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("imagen-3.0-generate-002")
+                .to_string();
+            let aspect = match options.size.as_deref().unwrap_or("1024x1024") {
+                "1536x1024" => "3:2",
+                "1024x1536" => "2:3",
+                "16:9" | "1280x720" => "16:9",
+                "9:16" | "720x1280" => "9:16",
+                _ => "1:1",
+            };
+            let body = json!({
+                "instances": [{ "prompt": prompt }],
+                "parameters": {
+                    "sampleCount": 1,
+                    "aspectRatio": aspect,
+                }
+            });
+            let url = format!("{base_url}/models/{model}:predict");
+            let response = post_json(provider, &url, headers, body).await?;
+            let b64 = response
+                .get("predictions")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("bytesBase64Encoded"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    provider_error(provider, "response did not include image prediction data")
+                })?;
+            let bytes = STANDARD.decode(b64).map_err(|error| {
+                provider_error(provider, format!("failed to decode image bytes: {error}"))
+            })?;
+            Ok((bytes, "png".to_string(), model))
         }
         _ => Err(provider_error(
             provider,
@@ -1540,32 +1652,50 @@ pub async fn generate_provider_image(
     }
 }
 
-/// Generate a video via a cloud provider API and return the raw MP4 bytes.
-/// Currently supports OpenAI Sora only; all other providers return an error.
+/// Generate a video via OpenAI Sora or a compatible Custom endpoint.
+/// Returns `(raw_mp4_bytes, extension, model_used)`.
 pub async fn generate_provider_video<F>(
     provider: ProviderKind,
     secrets: &ProviderSecrets,
     config: Option<&ProviderConfig>,
     prompt: &str,
+    options: &MediaGenerationOptions,
     mut on_progress: F,
-) -> AppResult<Vec<u8>>
+) -> AppResult<(Vec<u8>, String, String)>
 where
     F: FnMut(String, Option<u64>),
 {
     match provider {
-        ProviderKind::OpenAI => {
-            let api_key = provider_key(secrets, provider)
-                .ok_or_else(|| provider_error(provider, "no API key is saved"))?;
+        ProviderKind::OpenAI | ProviderKind::Custom => {
+            let api_key = provider_key(secrets, provider);
+            if provider.requires_key() && api_key.is_none() {
+                return Err(provider_error(provider, "no API key is saved"));
+            }
             let base_url = provider.resolved_base_url(config);
-            let mut headers = HeaderMap::new();
-            headers.insert(AUTHORIZATION, header_value(&format!("Bearer {api_key}"))?);
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            if base_url.is_empty() {
+                return Err(provider_error(provider, "base URL is not configured"));
+            }
+            let headers = build_auth_headers(provider, api_key)?;
+            let model = options
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("sora-2")
+                .to_string();
+            let size = options
+                .size
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1280x720");
+            let seconds = options.duration_seconds.unwrap_or(4).clamp(2, 20);
 
-            let body = serde_json::json!({
-                "model": "sora-2",
+            let body = json!({
+                "model": model,
                 "prompt": prompt,
-                "size": "1280x720",
-                "seconds": "4"
+                "size": size,
+                "seconds": seconds.to_string(),
             });
             let mut video = post_json(
                 provider,
@@ -1614,12 +1744,13 @@ where
             }
 
             if status == "completed" {
-                return get_bytes(
+                let bytes = get_bytes(
                     provider,
                     &format!("{base_url}/videos/{video_id}/content?variant=video"),
                     headers,
                 )
-                .await;
+                .await?;
+                return Ok((bytes, "mp4".to_string(), model));
             }
 
             if status == "failed" {
@@ -1639,6 +1770,93 @@ where
         _ => Err(provider_error(
             provider,
             "video generation is not supported for this provider",
+        )),
+    }
+}
+
+/// Generate speech/audio (TTS) via OpenAI or an OpenAI-compatible `/audio/speech` endpoint.
+/// Returns `(raw_audio_bytes, format_extension, model_used)`.
+pub async fn generate_provider_audio(
+    provider: ProviderKind,
+    secrets: &ProviderSecrets,
+    config: Option<&ProviderConfig>,
+    text: &str,
+    options: &MediaGenerationOptions,
+) -> AppResult<(Vec<u8>, String, String)> {
+    match provider {
+        ProviderKind::OpenAI | ProviderKind::Custom => {
+            let api_key = provider_key(secrets, provider);
+            if provider.requires_key() && api_key.is_none() {
+                return Err(provider_error(provider, "no API key is saved"));
+            }
+            let base_url = provider.resolved_base_url(config);
+            if base_url.is_empty() {
+                return Err(provider_error(provider, "base URL is not configured"));
+            }
+            let headers = build_auth_headers(provider, api_key)?;
+            let model = options
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("gpt-4o-mini-tts")
+                .to_string();
+            let voice = options
+                .voice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("alloy");
+            let format = match options
+                .format
+                .as_deref()
+                .unwrap_or("mp3")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "wav" => "wav",
+                "opus" => "opus",
+                "flac" => "flac",
+                "aac" => "aac",
+                _ => "mp3",
+            };
+            let speed = options.speed.unwrap_or(1.0).clamp(0.25, 4.0);
+            let body = json!({
+                "model": model,
+                "input": text,
+                "voice": voice,
+                "response_format": format,
+                "speed": speed,
+            });
+            let url = format!("{base_url}/audio/speech");
+            let response = client()
+                .post(&url)
+                .headers(headers)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| provider_error(provider, format!("audio request failed: {e}")))?;
+
+            let status = response.status();
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| provider_error(provider, format!("failed to read audio: {e}")))?;
+            if !status.is_success() {
+                return Err(provider_error(
+                    provider,
+                    format!(
+                        "HTTP {}: {}",
+                        status,
+                        clip_error_body(&String::from_utf8_lossy(&bytes))
+                    ),
+                ));
+            }
+            Ok((bytes.to_vec(), format.to_string(), model))
+        }
+        _ => Err(provider_error(
+            provider,
+            "audio generation is not supported for this provider",
         )),
     }
 }

@@ -2,6 +2,7 @@ import {
   Check,
   CheckCircle,
   Copy,
+  Download,
   FileUp,
   Film,
   Image,
@@ -9,6 +10,7 @@ import {
   Pin,
   RotateCcw,
   Trash2,
+  Volume2,
 } from "lucide-react";
 import { useState } from "react";
 import { MessageRenderer } from "../MessageRenderer";
@@ -16,26 +18,69 @@ import { backend } from "../lib/backend";
 import { initial } from "../lib/utils";
 import type { ChatMessage, ChatRecord, MediaAsset, ProfileRecord, CharacterRecord } from "../types";
 
-export function MessageAttachmentPreview({ asset }: { asset: MediaAsset }) {
+export function MessageAttachmentPreview({
+  asset,
+  onPreview,
+}: {
+  asset: MediaAsset;
+  onPreview?: (asset: MediaAsset) => void;
+}) {
+  const [copied, setCopied] = useState(false);
   const src = backend.toAssetUrl(asset.thumbnailPath ?? asset.path);
+  const fullSrc = backend.toAssetUrl(asset.path);
   const status = asset.status ?? "ready";
   const isPending = asset.path.startsWith("pending://") || status === "pending";
   const isFailed = status === "failed";
-  const label = asset.sourceLabel ?? (asset.kind === "image" ? "Image" : asset.kind === "video" ? "Video" : "File");
+  const label =
+    asset.sourceLabel ??
+    (asset.kind === "image"
+      ? "Image"
+      : asset.kind === "video"
+        ? "Video"
+        : asset.kind === "audio"
+          ? "Audio"
+          : "File");
   const prompt = asset.prompt ?? asset.contentPreview ?? "";
+
+  function handleCopyPrompt() {
+    if (!prompt) return;
+    navigator.clipboard.writeText(prompt).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1400);
+  }
 
   return (
     <div className={`message-attachment ${asset.kind} ${isPending ? "pending" : ""}${isFailed ? " failed" : ""}`}>
       <div className="message-attachment-preview">
         {asset.kind === "image" && src && !isPending && !isFailed ? (
-          <img src={src} alt={label} />
-        ) : asset.kind === "video" && src && !isPending && !isFailed ? (
-          <video src={src} controls preload="metadata" />
+          <button
+            type="button"
+            className="attachment-image-btn"
+            title="Expand preview"
+            onClick={() => onPreview?.(asset)}
+          >
+            <img src={src} alt={label} />
+          </button>
+        ) : asset.kind === "video" && fullSrc && !isPending && !isFailed ? (
+          <video src={fullSrc} controls preload="metadata" />
+        ) : asset.kind === "audio" && fullSrc && !isPending && !isFailed ? (
+          <div className="attachment-audio-wrap">
+            <Volume2 size={18} />
+            <audio src={fullSrc} controls preload="metadata" />
+          </div>
         ) : asset.kind === "file" && asset.contentPreview ? (
           <pre>{asset.contentPreview.replace(/^Extracted text from .*?:\n/, "").slice(0, 320)}</pre>
         ) : (
           <div className="generation-placeholder">
-            {asset.kind === "video" ? <Film size={24} /> : asset.kind === "image" ? <Image size={24} /> : <FileUp size={24} />}
+            {asset.kind === "video" ? (
+              <Film size={24} />
+            ) : asset.kind === "audio" ? (
+              <Volume2 size={24} />
+            ) : asset.kind === "image" ? (
+              <Image size={24} />
+            ) : (
+              <FileUp size={24} />
+            )}
             {isPending && <span className="generation-spinner" aria-hidden="true" />}
           </div>
         )}
@@ -47,6 +92,22 @@ export function MessageAttachmentPreview({ asset }: { asset: MediaAsset }) {
           {asset.modelUsed ? ` · ${asset.modelUsed}` : ""}
         </span>
         {prompt && <small>{prompt}</small>}
+        {!isPending && !isFailed && (prompt || fullSrc) && (
+          <div className="attachment-actions">
+            {prompt && (
+              <button type="button" className="msg-action-btn" onClick={handleCopyPrompt}>
+                {copied ? <Check size={10} /> : <Copy size={10} />}
+                <span>{copied ? "Copied" : "Prompt"}</span>
+              </button>
+            )}
+            {fullSrc && (
+              <a className="msg-action-btn" href={fullSrc} download={label}>
+                <Download size={10} />
+                <span>Download</span>
+              </a>
+            )}
+          </div>
+        )}
         {isPending && <div className="generation-bar" aria-hidden="true"><i /></div>}
       </div>
     </div>
@@ -65,6 +126,7 @@ interface MessageItemProps {
   onEdit: (chatId: string, messageId: string, text: string) => void;
   onRegenerate: (chatId: string, messageId: string) => void;
   onDelete: (chatId: string, messageId: string) => void;
+  onPreviewMedia?: (asset: MediaAsset) => void;
 }
 
 export function MessageItem({
@@ -79,6 +141,7 @@ export function MessageItem({
   onEdit,
   onRegenerate,
   onDelete,
+  onPreviewMedia,
 }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
   const isPending = m.id.startsWith("pending-");
@@ -127,7 +190,7 @@ export function MessageItem({
         {m.attachments.length > 0 && (
           <div className="attachment-row">
             {m.attachments.map((a) => (
-              <MessageAttachmentPreview key={a.id} asset={a} />
+              <MessageAttachmentPreview key={a.id} asset={a} onPreview={onPreviewMedia} />
             ))}
           </div>
         )}

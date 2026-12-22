@@ -2,6 +2,8 @@ import type { ProviderId, ViewId } from "../types";
 
 export const VIEW_LABELS: Record<ViewId, string> = {
   chat: "Chat",
+  code: "Code",
+  studio: "Studio",
   providers: "Providers",
   models: "Models",
   gallery: "Gallery",
@@ -9,6 +11,36 @@ export const VIEW_LABELS: Record<ViewId, string> = {
   backups: "Backups",
   diagnostics: "Diagnostics",
 };
+
+export const TTS_VOICES = [
+  { id: "alloy", label: "Alloy", desc: "Balanced & versatile" },
+  { id: "ash", label: "Ash", desc: "Warm & grounded" },
+  { id: "ballad", label: "Ballad", desc: "Expressive & smooth" },
+  { id: "coral", label: "Coral", desc: "Bright & clear" },
+  { id: "echo", label: "Echo", desc: "Calm & resonant" },
+  { id: "fable", label: "Fable", desc: "Narrative & lively" },
+  { id: "nova", label: "Nova", desc: "Crisp & energetic" },
+  { id: "onyx", label: "Onyx", desc: "Deep & steady" },
+  { id: "sage", label: "Sage", desc: "Measured & thoughtful" },
+  { id: "shimmer", label: "Shimmer", desc: "Soft & friendly" },
+] as const;
+
+export const IMAGE_SIZES = ["1024x1024", "1536x1024", "1024x1536", "1792x1024", "1024x1792"] as const;
+export const IMAGE_QUALITIES = ["low", "medium", "high", "auto"] as const;
+export const IMAGE_FORMATS = ["png", "jpeg", "webp"] as const;
+
+export const VIDEO_SIZES = ["1280x720", "720x1280", "1920x1080"] as const;
+export const VIDEO_DURATIONS = [4, 6, 8, 12] as const;
+export const AUDIO_FORMATS = ["mp3", "wav", "opus", "flac", "aac"] as const;
+export const AUDIO_MODELS = ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"] as const;
+
+export const CODE_SLASH_PRESETS = [
+  { id: "fix", label: "/fix", prompt: "Inspect the active file and terminal error output, then apply the minimal surgical patch_file fix." },
+  { id: "explain", label: "/explain", prompt: "Explain how this file works, its key invariants, and any subtle edge cases." },
+  { id: "test", label: "/test", prompt: "Write thorough unit tests covering the core logic and edge cases for this file." },
+  { id: "refactor", label: "/refactor", prompt: "Refactor this file for clarity and maintainability without changing behavior. Use patch_file." },
+  { id: "review", label: "/review", prompt: "Review this file for bugs, security risks, race conditions, and performance issues." },
+] as const;
 
 export const MAX_ATTACHMENT_BYTES = 128 * 1024 * 1024;
 export const HISTORY_MAX = 30;
