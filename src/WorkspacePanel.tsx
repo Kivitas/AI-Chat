@@ -1,20 +1,23 @@
-/**
- * WorkspacePanel.tsx
- *
- * Collapsible file-tree panel that shows the attached folder context for a chat.
- * Clicking a file opens it in the FileViewerModal.
- */
 import { useEffect, useState } from "react";
+import { AlertTriangle, FileText, Folder, FolderOpen, X } from "lucide-react";
 import { backend } from "./lib/backend";
 import type { FolderContext, FolderFile } from "./types";
 import { FileViewerModal } from "./FileViewerModal";
+import { fmtBytes } from "./lib/utils";
 
 interface Props {
   folderPath: string;
   onClose: () => void;
 }
 
-/** Build a simple folder tree from the flat list of FolderFiles. */
+interface TreeNode {
+  name: string;
+  path: string;
+  isDir: boolean;
+  children?: TreeNode[];
+  file?: FolderFile;
+}
+
 function buildTree(files: FolderFile[]): TreeNode[] {
   const root: TreeNode[] = [];
   const dirMap = new Map<string, TreeNode>();
@@ -42,14 +45,6 @@ function buildTree(files: FolderFile[]): TreeNode[] {
   return root;
 }
 
-interface TreeNode {
-  name: string;
-  path: string;
-  isDir: boolean;
-  children?: TreeNode[];
-  file?: FolderFile;
-}
-
 function TreeItem({
   node,
   depth,
@@ -70,12 +65,15 @@ function TreeItem({
           style={{ paddingLeft: `${8 + depth * 14}px` }}
           onClick={() => setOpen((v) => !v)}
         >
-          <span className="ws-icon">{open ? "📂" : "📁"}</span>
+          <span className="ws-icon">
+            {open ? <FolderOpen size={13} /> : <Folder size={13} />}
+          </span>
           <span className="ws-name">{node.name}/</span>
         </button>
-        {open && node.children?.map((child) => (
-          <TreeItem key={child.path} node={child} depth={depth + 1} onFileClick={onFileClick} />
-        ))}
+        {open &&
+          node.children?.map((child) => (
+            <TreeItem key={child.path} node={child} depth={depth + 1} onFileClick={onFileClick} />
+          ))}
       </div>
     );
   }
@@ -87,19 +85,13 @@ function TreeItem({
       style={{ paddingLeft: `${8 + depth * 14}px` }}
       onClick={() => node.file && onFileClick(node.file)}
     >
-      <span className="ws-icon">📄</span>
+      <span className="ws-icon">
+        <FileText size={13} />
+      </span>
       <span className="ws-name">{node.name}</span>
-      {node.file && (
-        <span className="ws-size">{formatBytes(node.file.sizeBytes)}</span>
-      )}
+      {node.file && <span className="ws-size">{fmtBytes(node.file.sizeBytes)}</span>}
     </button>
   );
-}
-
-function formatBytes(b: number): string {
-  if (b < 1024) return `${b} B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
-  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function WorkspacePanel({ folderPath, onClose }: Props) {
@@ -115,11 +107,20 @@ export function WorkspacePanel({ folderPath, onClose }: Props) {
       setError(null);
       backend
         .readChatFolder(folderPath)
-        .then((res) => { if (active) setCtx(res); })
-        .catch((e) => { if (active) setError(String(e)); })
-        .finally(() => { if (active) setLoading(false); });
+        .then((res) => {
+          if (active) setCtx(res);
+        })
+        .catch((e) => {
+          if (active) setError(String(e));
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
     }, 0);
-    return () => { active = false; clearTimeout(t); };
+    return () => {
+      active = false;
+      clearTimeout(t);
+    };
   }, [folderPath]);
 
   const folderName = folderPath.split(/[/\\]/).filter(Boolean).pop() ?? folderPath;
@@ -129,7 +130,7 @@ export function WorkspacePanel({ folderPath, onClose }: Props) {
     <div className="workspace-panel">
       <div className="workspace-header">
         <span className="workspace-title">
-          <span>📁</span>
+          <FolderOpen size={14} />
           <span>{folderName}</span>
         </span>
         <div className="workspace-header-actions">
@@ -144,33 +145,32 @@ export function WorkspacePanel({ folderPath, onClose }: Props) {
             className="workspace-close"
             onClick={onClose}
             title="Close workspace panel"
+            aria-label="Close workspace panel"
           >
-            ✕
+            <X size={14} />
           </button>
         </div>
       </div>
 
       <div className="workspace-tree">
         {loading && <div className="workspace-loading">Scanning folder…</div>}
-        {error && <div className="workspace-error">⚠ {error}</div>}
+        {error && (
+          <div className="workspace-error">
+            <AlertTriangle size={13} /> {error}
+          </div>
+        )}
         {!loading && !error && ctx && tree.length === 0 && (
           <div className="workspace-empty">No readable files found.</div>
         )}
-        {!loading && !error && tree.map((node) => (
-          <TreeItem
-            key={node.path}
-            node={node}
-            depth={0}
-            onFileClick={setSelectedFile}
-          />
-        ))}
+        {!loading &&
+          !error &&
+          tree.map((node) => (
+            <TreeItem key={node.path} node={node} depth={0} onFileClick={setSelectedFile} />
+          ))}
       </div>
 
       {selectedFile && (
-        <FileViewerModal
-          file={selectedFile}
-          onClose={() => setSelectedFile(null)}
-        />
+        <FileViewerModal file={selectedFile} onClose={() => setSelectedFile(null)} />
       )}
     </div>
   );

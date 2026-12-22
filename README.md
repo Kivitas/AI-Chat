@@ -1,26 +1,44 @@
 # AI Chat
 
-A desktop chat app for running local GGUF models, with optional provider keys when you want to use cloud models too.
+A modern, local-first desktop AI chat app for running local GGUF models, local OpenAI-compatible servers (Ollama, LM Studio), and cloud API providers — all inside a single encrypted, portable folder.
 
-The app is built with Tauri, React, and Rust. It is meant to run from one folder, keep chats on disk, and avoid sending anything out unless remote providers are enabled in settings.
+Built with **Tauri v2**, **React**, **TypeScript**, and **Rust**. Chats and API keys are encrypted locally with AES-256-GCM + Argon2id. Nothing leaves your device unless you explicitly enable API providers.
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![CI](https://github.com/Kivitas/ai-chat/actions/workflows/ci.yml/badge.svg)](https://github.com/Kivitas/ai-chat/actions/workflows/ci.yml)
 
-## What It Does
+## Highlights
 
-- Runs local `.gguf` chat models through `llama-cli`.
-- Keeps chats encrypted after setup.
-- Supports Markdown, code highlighting, and KaTeX math.
-- Lets each chat use its own model, names, avatars, and instructions.
-- Has incognito chats that are not saved.
-- Can use OpenAI, OpenRouter, Gemini, Claude, or Mistral if you add keys.
-- Has settings, themes, diagnostics, backups, and a media gallery.
-- Can hand off image or video generation jobs to local runtimes, or use OpenAI when provider media generation is enabled.
+- **Modern Chat Interface**
+  - Clean floating composer with inline searchable model switcher, file/folder attachments, and one-click **Stop** & **Regenerate** controls.
+  - Date-grouped sidebar (**Pinned**, **Today**, **Yesterday**, **Previous 7 days**, **Older**), archive toggle, search, and quick pin buttons.
+  - Rich message rendering with GitHub-flavored Markdown, syntax-highlighted code blocks with copy feedback, KaTeX math, and collapsible **`<think>...</think>` reasoning panels**.
+  - Curated light, dark, and AMOLED/night themes with minimal, card, or bubble message styles.
+  - Keyboard shortcuts: `Ctrl/Cmd+K` (model picker / search), `Ctrl/Cmd+N` (new chat), `Escape` (close popovers & modals).
+  - Incognito mode for ephemeral replies that are never persisted to disk.
+
+- **Expanded API Providers & Per-Provider Model Selection**
+  - Supports **11 providers**: **OpenAI**, **OpenRouter**, **Gemini**, **Claude (Anthropic)**, **Mistral**, **Groq**, **DeepSeek**, **xAI**, **Ollama**, **LM Studio**, and **Custom OpenAI-compatible endpoints**.
+  - Dedicated **Providers** view with:
+    - Master local-only / remote toggle and per-provider enable/pause switches.
+    - Encrypted API key management (mask/reveal/replace/delete).
+    - Optional custom **Base URL** override for proxies, vLLM, Together, Ollama, or LM Studio.
+    - **Test Connection** with latency check.
+    - **Fetch Models** directly from provider `/models` endpoints.
+    - **Default model** selection, multi-model pinning chips for the chat switcher, and custom model ID entry.
+  - Native **multi-turn `messages` arrays** for cloud/API providers (preserving system, user, and assistant roles).
+  - Reasoning-model support (automatically omits `temperature` for OpenAI reasoning models and wraps reasoning deltas in collapsible `<think>` blocks).
+  - Cooperative streaming cancellation via SSE.
+
+- **Local-First Models & Workspace Tools**
+  - Runs local `.gguf` chat models through isolated `llama-cli` execution.
+  - Attach a workspace folder per chat (or globally) to browse files and apply agentic `<tool_call>` edits.
+  - Optional local image/video runtimes or OpenAI GPT Image / Sora generation.
+  - Built-in gallery, encrypted backups, and diagnostics with live throughput/latency charts.
 
 ## Folder Layout
 
-In a release folder, keep the exe at the top level:
+In a release folder, keep the executable at the top level:
 
 ```text
 AI Chat/
@@ -46,60 +64,58 @@ AI Chat/
 `-- README.md
 ```
 
-`Data/Models/` is for chat `.gguf` files. The app scans it recursively.
+- `Data/Models/` — scanned recursively for chat `.gguf` files.
+- `Runtimes/Chat/` — place `llama-cli.exe` (Windows) or `llama-cli` (Linux/macOS) here.
+- `Runtimes/Image/` and `Runtimes/Video/` — optional local media runtimes paired with `Data/ImageModels/` and `Data/VideoModels/`.
 
-`Runtimes/Chat/` is where `llama-cli.exe` goes on Windows. On Linux or macOS, put the executable there as `llama-cli`.
+## Providers & Model Selection
 
-Image and video generation need their own runtime executables in `Runtimes/Image/` and `Runtimes/Video/`. Their model files go in `Data/ImageModels/` and `Data/VideoModels/`.
+Open the **Providers** tab in the sidebar (or click **Manage API providers & models** at the bottom of the model switcher):
 
-## API Keys
+1. Toggle **Providers enabled** at the top of the view.
+2. Expand any provider (**OpenAI**, **OpenRouter**, **Gemini**, **Claude**, **Mistral**, **Groq**, **DeepSeek**, **xAI**, **Ollama**, **LM Studio**, or **Custom API**).
+3. Add an API key (optional for Ollama, LM Studio, and Custom) and optional Base URL override.
+4. Click **Test** to verify connectivity and **Fetch models** to discover live models from the endpoint.
+5. Select a **Default model**, pin any extra models you want in the chat switcher, or add a custom model ID.
+6. Click **Save providers & keys**.
 
-Open Settings, go to Providers, and add the keys you want.
-
-- OpenAI is used for OpenAI chat, image generation, and Sora video generation.
-- OpenRouter is available for chat models through OpenRouter.
-- Gemini, Claude, and Mistral are available for chat.
-
-Keys are stored in the local account config under `Data/Config/Accounts/`. Do not upload that folder.
+All keys are encrypted locally under `Data/Config/Accounts/` using your account master key. Never commit or upload `Data/Config/Accounts/`.
 
 ## Development
 
-Required tools:
+Prerequisites:
 
 - Node.js 20+
-- Rust stable
-- Tauri v2 prerequisites for your OS
+- Rust stable (MSRV `1.77.2`)
+- Tauri v2 OS prerequisites
 
-Common commands:
+Frontend commands:
 
 ```sh
 npm install
 npm run lint
 npm run build
+npm run validate:repo-files
 npm run tauri:dev
 ```
 
-Rust checks:
+Rust checks & tests:
 
 ```sh
 cd src-tauri
 cargo fmt --check
-cargo check
-cargo clippy -- -D warnings
-```
-
-Repository check:
-
-```sh
-npm run validate:repo-files
+cargo check --locked
+cargo test --lib --locked
 ```
 
 ## More Docs
 
 - Windows setup guide: [setup.md](setup.md)
 - Installation and release guide: [installation.md](installation.md)
-- Model and performance notes: [Docs/MODELS_AND_PERFORMANCE.md](Docs/MODELS_AND_PERFORMANCE.md)
+- Models, providers, and performance notes: [Docs/MODELS_AND_PERFORMANCE.md](Docs/MODELS_AND_PERFORMANCE.md)
+- Security policy: [SECURITY.md](SECURITY.md)
+- Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## License
 
-GPL-3.0-only. See [LICENSE](LICENSE).
+AGPL-3.0-only / GPL-3.0. See [LICENSE](LICENSE).

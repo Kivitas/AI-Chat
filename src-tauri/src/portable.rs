@@ -135,6 +135,7 @@ pub fn default_config() -> AppConfig {
             gpu_layers: None,
             max_tokens: Some(2048),
         }),
+        providers: HashMap::new(),
     }
 }
 

@@ -1,10 +1,5 @@
-/**
- * FileViewerModal.tsx
- *
- * Read-only modal that displays a file's content with syntax highlighting.
- * Reuses the CodeBlock rendering logic via a raw <pre> approach for simplicity.
- */
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Check, Copy, FileText, X } from "lucide-react";
 import type { FolderFile } from "./types";
 
 interface Props {
@@ -29,8 +24,8 @@ function detectLang(relPath: string): string {
 
 export function FileViewerModal({ file, onClose }: Props) {
   const overlayRef = useRef<HTMLDivElement>(null);
+  const [copied, setCopied] = useState(false);
 
-  // Close on backdrop click
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") onClose();
@@ -46,33 +41,42 @@ export function FileViewerModal({ file, onClose }: Props) {
     <div
       className="file-viewer-overlay"
       ref={overlayRef}
-      onClick={(e) => { if (e.target === overlayRef.current) onClose(); }}
+      onClick={(e) => {
+        if (e.target === overlayRef.current) onClose();
+      }}
     >
       <div className="file-viewer-modal">
         <div className="file-viewer-header">
-          <span className="file-viewer-path">📄 {file.relPath}</span>
+          <span className="file-viewer-path">
+            <FileText size={14} />
+            <span>{file.relPath}</span>
+          </span>
           <div className="file-viewer-actions">
             <button
               type="button"
               className="file-viewer-copy"
-              onClick={() => navigator.clipboard.writeText(content).catch(() => {})}
+              onClick={() => {
+                navigator.clipboard.writeText(content).catch(() => {});
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1400);
+              }}
             >
-              Copy
+              {copied ? <Check size={12} /> : <Copy size={12} />}
+              <span>{copied ? "Copied" : "Copy"}</span>
             </button>
             <button
               type="button"
               className="file-viewer-close"
+              aria-label="Close file viewer"
               onClick={onClose}
             >
-              ✕
+              <X size={14} />
             </button>
           </div>
         </div>
         <div className="file-viewer-body">
           <pre className="file-viewer-pre">
-            <code className={`language-${lang}`}>
-              {content}
-            </code>
+            <code className={`language-${lang}`}>{content}</code>
           </pre>
         </div>
         <div className="file-viewer-footer">

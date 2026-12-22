@@ -1,4 +1,6 @@
 import "katex/dist/katex.min.css";
+import "highlight.js/styles/github-dark.css";
+import { Brain, Check, ChevronDown, Copy } from "lucide-react";
 import { memo, useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
@@ -12,69 +14,72 @@ interface Props {
 }
 
 // ── Normalise LLM math output to remark-math format ──────────────────────────
-// LLMs sometimes emit \[...\], \(...\), or ```latex blocks.
-// This converts all of them to $$...$$ and $...$ which remark-math handles.
 function normaliseLatex(raw: string): string {
-  return (
-    raw
-      // Some local runtimes double-escape environment delimiters.
-      .replace(/\\\\(begin|end)\{/g, "\\$1{")
-      // KaTeX expects aligned/gathered inside display math, not top-level align/gather.
-      .replace(/\\begin\{align\*?\}/g, "\\begin{aligned}")
-      .replace(/\\end\{align\*?\}/g, "\\end{aligned}")
-      .replace(/\\begin\{gather\*?\}/g, "\\begin{gathered}")
-      .replace(/\\end\{gather\*?\}/g, "\\end{gathered}")
-      .replace(
-        /\\begin\{equation\*?\}([\s\S]*?)\\end\{equation\*?\}/g,
-        (_m, math) => `\n\n$$\n${String(math).trim()}\n$$\n\n`,
-      )
-      // ```latex ... ``` or ```math ... ``` -> display block
-      .replace(
-        /```(?:latex|math)\s*([\s\S]*?)```/gi,
-        (_m, math) => `\n\n$$\n${math.trim()}\n$$\n\n`,
-      )
-      // \[...\] -> display block (including multi-line)
-      .replace(/\\\[([\s\S]*?)\\\]/g, (_m, math) => `\n\n$$\n${math.trim()}\n$$\n\n`)
-      // \(...\) -> inline (including multi-line)
-      .replace(/\\\(([\s\S]*?)\\\)/g, (_m, math) => `$${String(math).trim()}$`)
-      // \begin{equation}...  and similar environments -> display block
-      .replace(
-        /(^|[^$])\\begin\{(aligned|alignedat|gathered|multline\*?|split|cases|array|matrix|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix)\}([\s\S]*?)\\end\{\2\}/g,
-        (_m, prefix, env, math) =>
-          `${prefix}\n\n$$\n\\begin{${env}}${math}\\end{${env}}\n$$\n\n`,
-      )
-      // <math>...</math> MathML → display block
-      .replace(/<math[^>]*>([\s\S]*?)<\/math>/gi, (_m, math) => `\n\n$$\n${math.trim()}\n$$\n\n`)
-  );
+  return raw
+    .replace(/\\\\(begin|end)\{/g, "\\$1{")
+    .replace(/\\begin\{align\*?\}/g, "\\begin{aligned}")
+    .replace(/\\end\{align\*?\}/g, "\\end{aligned}")
+    .replace(/\\begin\{gather\*?\}/g, "\\begin{gathered}")
+    .replace(/\\end\{gather\*?\}/g, "\\end{gathered}")
+    .replace(
+      /\\begin\{equation\*?\}([\s\S]*?)\\end\{equation\*?\}/g,
+      (_m, math) => `\n\n$$\n${String(math).trim()}\n$$\n\n`,
+    )
+    .replace(
+      /```(?:latex|math)\s*([\s\S]*?)```/gi,
+      (_m, math) => `\n\n$$\n${math.trim()}\n$$\n\n`,
+    )
+    .replace(/\\\[([\s\S]*?)\\\]/g, (_m, math) => `\n\n$$\n${math.trim()}\n$$\n\n`)
+    .replace(/\\\(([\s\S]*?)\\\)/g, (_m, math) => `$${String(math).trim()}$`)
+    .replace(
+      /(^|[^$])\\begin\{(aligned|alignedat|gathered|multline\*?|split|cases|array|matrix|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix)\}([\s\S]*?)\\end\{\2\}/g,
+      (_m, prefix, env, math) =>
+        `${prefix}\n\n$$\n\\begin{${env}}${math}\\end{${env}}\n$$\n\n`,
+    )
+    .replace(/<math[^>]*>([\s\S]*?)<\/math>/gi, (_m, math) => `\n\n$$\n${math.trim()}\n$$\n\n`);
 }
 
 // ── Strip <tool_call> blocks from visible text ────────────────────────────────
-// These are rendered separately as tool-result cards in App.tsx
 function stripToolCalls(text: string): string {
   let cleaned = text
     .replace(/```xml\s*<tool_call>[\s\S]*?<\/tool_call>\s*```/gi, "")
     .replace(/```\s*<tool_call>[\s\S]*?<\/tool_call>\s*```/gi, "")
     .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, "");
 
-  // Hide incomplete tool calls at the end of the text during streaming
   const incompleteIndex = cleaned.lastIndexOf("<tool_call>");
-  if (incompleteIndex !== -1) {
-    if (cleaned.indexOf("</tool_call>", incompleteIndex) === -1) {
-      let stripStart = incompleteIndex;
-      const before = cleaned.slice(0, incompleteIndex);
-      if (before.trimEnd().endsWith("```xml")) {
-        stripStart = before.lastIndexOf("```xml");
-      } else if (before.trimEnd().endsWith("```")) {
-        stripStart = before.lastIndexOf("```");
-      }
-      cleaned = cleaned.slice(0, stripStart);
+  if (incompleteIndex !== -1 && cleaned.indexOf("</tool_call>", incompleteIndex) === -1) {
+    let stripStart = incompleteIndex;
+    const before = cleaned.slice(0, incompleteIndex);
+    if (before.trimEnd().endsWith("```xml")) {
+      stripStart = before.lastIndexOf("```xml");
+    } else if (before.trimEnd().endsWith("```")) {
+      stripStart = before.lastIndexOf("```");
     }
+    cleaned = cleaned.slice(0, stripStart);
   }
 
   return cleaned.trim();
 }
 
-// ── Copy button with "Copied!" feedback ──────────────────────────────────────
+// ── Extract optional <think>...</think> reasoning block ──────────────────────
+function extractThinking(raw: string): { thinking: string; answer: string; streaming: boolean } {
+  const openTag = "<think>";
+  const closeTag = "</think>";
+  const start = raw.indexOf(openTag);
+  if (start === -1) {
+    return { thinking: "", answer: raw, streaming: false };
+  }
+  const end = raw.indexOf(closeTag, start + openTag.length);
+  if (end === -1) {
+    const thinking = raw.slice(start + openTag.length).trim();
+    const answer = raw.slice(0, start).trim();
+    return { thinking, answer, streaming: true };
+  }
+  const thinking = raw.slice(start + openTag.length, end).trim();
+  const answer = `${raw.slice(0, start)}${raw.slice(end + closeTag.length)}`.trim();
+  return { thinking, answer, streaming: false };
+}
+
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -87,14 +92,13 @@ function CopyButton({ text }: { text: string }) {
         setTimeout(() => setCopied(false), 1400);
       }}
     >
-      {copied ? "Copied!" : "Copy"}
+      {copied ? <Check size={11} /> : <Copy size={11} />}
+      <span>{copied ? "Copied" : "Copy"}</span>
     </button>
   );
 }
 
-// ── Syntax-highlight using highlight.js on the client ────────────────────────
 let hljs: typeof import("highlight.js").default | null = null;
-let hljsStyleInjected = false;
 const HIGHLIGHT_LANGUAGES = [
   "python", "javascript", "typescript", "rust", "cpp", "c", "java", "go",
   "bash", "shell", "sh", "json", "html", "css", "sql", "yaml", "toml",
@@ -106,20 +110,9 @@ async function loadHljs() {
   if (hljs) return hljs;
   const mod = await import("highlight.js");
   hljs = mod.default;
-  if (!hljsStyleInjected) {
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.href = new URL(
-      "highlight.js/styles/github-dark.css",
-      import.meta.url,
-    ).href;
-    document.head.appendChild(link);
-    hljsStyleInjected = true;
-  }
   return hljs;
 }
 
-// ── Code block component ──────────────────────────────────────────────────────
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const highlightKey = `${lang}\u0000${code}`;
   const [highlighted, setHighlighted] = useState<{ key: string; value: string } | null>(null);
@@ -140,7 +133,9 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
       }
     });
 
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, [code, highlightKey, lang]);
 
   const highlightedHtml = highlighted?.key === highlightKey ? highlighted.value : null;
@@ -177,11 +172,9 @@ const markdownComponents: Components = {
     }
     return <CodeBlock lang={lang} code={raw} />;
   },
-
   pre({ children }) {
     return <>{children}</>;
   },
-
   table({ children, ...props }) {
     return (
       <div className="table-wrap">
@@ -189,7 +182,6 @@ const markdownComponents: Components = {
       </div>
     );
   },
-
   a({ children, href, ...props }) {
     return (
       <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
@@ -199,30 +191,51 @@ const markdownComponents: Components = {
   },
 };
 
-// ── KaTeX rehype options ──────────────────────────────────────────────────────
 const katexOptions = {
-  throwOnError: false,       // never crash on bad LaTeX — show a red error inline
-  colorIsTextColor: true,    // let KaTeX inherit CSS text colour natively
+  throwOnError: false,
+  colorIsTextColor: true,
   trust: false,
   strict: "ignore" as const,
 };
 
-// ── Main component ────────────────────────────────────────────────────────────
+function ThinkingPanel({ content, streaming }: { content: string; streaming: boolean }) {
+  const [open, setOpen] = useState(streaming);
+  return (
+    <div className={`thinking-panel${streaming ? " streaming" : ""}`}>
+      <button
+        type="button"
+        className="thinking-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <Brain size={13} />
+        <span>{streaming ? "Thinking…" : "Reasoning"}</span>
+        <ChevronDown size={13} className={open ? "chevron open" : "chevron"} />
+      </button>
+      {open && <div className="thinking-body">{content}</div>}
+    </div>
+  );
+}
+
 export const MessageRenderer = memo(function MessageRenderer({ text, role }: Props) {
-  // Strip any remaining <tool_call> blocks (backend should have cleaned these,
-  // but guard client-side as well for streaming partial content)
   const withoutToolCalls = stripToolCalls(text);
-  const processed = normaliseLatex(withoutToolCalls);
+  const { thinking, answer, streaming } = role === "assistant"
+    ? extractThinking(withoutToolCalls)
+    : { thinking: "", answer: withoutToolCalls, streaming: false };
+  const processed = normaliseLatex(answer);
 
   return (
     <div className={`msg-rendered msg-rendered-${role}`}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[[rehypeKatex, katexOptions]]}
-        components={markdownComponents}
-      >
-        {processed}
-      </ReactMarkdown>
+      {thinking && <ThinkingPanel content={thinking} streaming={streaming} />}
+      {processed && (
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm, remarkMath]}
+          rehypePlugins={[[rehypeKatex, katexOptions]]}
+          components={markdownComponents}
+        >
+          {processed}
+        </ReactMarkdown>
+      )}
     </div>
   );
 });

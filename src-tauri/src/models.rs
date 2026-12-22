@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +100,16 @@ pub struct GenerationConfig {
     pub max_tokens: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProviderConfig {
+    pub enabled: Option<bool>,
+    pub base_url: Option<String>,
+    pub default_model: Option<String>,
+    pub enabled_models: Vec<String>,
+    pub cached_models: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -110,6 +122,8 @@ pub struct AppConfig {
     pub privacy: PrivacyConfig,
     pub security: SecurityConfig,
     pub generation: Option<GenerationConfig>,
+    #[serde(default)]
+    pub providers: HashMap<String, ProviderConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +169,10 @@ pub struct ModelRecord {
     pub available: bool,
     pub favorite: bool,
     pub missing: bool,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,10 +191,41 @@ pub struct RuntimeRecord {
 pub struct ProviderStatusRecord {
     pub id: String,
     pub label: String,
+    pub category: String,
+    pub description: String,
+    pub requires_key: bool,
+    pub supports_base_url: bool,
+    pub default_base_url: String,
+    pub base_url: String,
     pub default_model_id: String,
+    pub configured_model_id: String,
+    pub suggested_models: Vec<String>,
+    pub enabled_models: Vec<String>,
+    pub cached_models: Vec<String>,
+    pub enabled: bool,
     pub has_key: bool,
     pub available: bool,
     pub note: String,
+    pub supports_image_gen: bool,
+    pub supports_video_gen: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelInfo {
+    pub id: String,
+    pub label: Option<String>,
+    pub context_length: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderTestResult {
+    pub ok: bool,
+    pub provider_id: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +252,8 @@ pub struct ChatMessage {
     pub created_at: String,
     pub pinned: bool,
     pub attachments: Vec<MediaAsset>,
+    #[serde(default)]
+    pub model_used: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -373,16 +424,24 @@ pub struct SettingsUpdatePayload {
     pub generation: Option<GenerationConfig>,
     pub remote_providers: bool,
     pub provider_keys: Option<ProviderSecretsUpdatePayload>,
+    #[serde(default)]
+    pub provider_configs: Option<HashMap<String, ProviderConfig>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ProviderSecretsUpdatePayload {
     pub openai_key: Option<String>,
     pub openrouter_key: Option<String>,
     pub gemini_key: Option<String>,
     pub claude_key: Option<String>,
     pub mistral_key: Option<String>,
+    pub groq_key: Option<String>,
+    pub deepseek_key: Option<String>,
+    pub xai_key: Option<String>,
+    pub ollama_key: Option<String>,
+    pub lmstudio_key: Option<String>,
+    pub custom_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

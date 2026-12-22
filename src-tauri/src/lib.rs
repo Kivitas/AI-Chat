@@ -11,7 +11,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
     time::Duration,
 };
 
@@ -28,22 +31,23 @@ use crate::{
         AppSnapshot, AuthCapabilities, BackupRecord, BackupResult, CharacterRecord, ChatMessage,
         ChatRecord, ChatSettings, ChatSettingsUpdatePayload, DiagnosticsReport, FolderContext,
         FolderFile, GenerationConfig, MediaAsset, MediaPromptPreview, ModelRecord, ProfileRecord,
-        SaveCharacterPayload, SaveProfilePayload, SettingsUpdatePayload, SetupPayload, ToolCall,
-        ToolCallResult,
+        ProviderConfig, ProviderModelInfo, ProviderTestResult, SaveCharacterPayload,
+        SaveProfilePayload, SettingsUpdatePayload, SetupPayload, ToolCall, ToolCallResult,
     },
     portable::{
         detect_app_root, folder_size, load_or_create_config, read_json, resolve_paths, to_iso_time,
         write_json,
     },
     providers::{
-        generate_provider_image, generate_provider_reply, generate_provider_reply_streaming,
-        generate_provider_video, preferred_image_provider, preferred_provider_kind,
-        preferred_video_provider, provider_from_model_id, provider_models, provider_statuses,
-        ProviderKind,
+        fetch_provider_models as fetch_remote_provider_models, generate_provider_image,
+        generate_provider_reply, generate_provider_reply_streaming, generate_provider_video,
+        parse_provider_model_id, preferred_image_provider, preferred_provider_kind,
+        preferred_video_provider, provider_models, provider_statuses,
+        test_provider_connection as probe_provider_connection, ChatTurn, ProviderKind,
+        ProviderRequest,
     },
     storage::{AppStorage, ProviderSecrets},
 };
-
 
 #[derive(Default)]
 struct SessionState {
@@ -53,6 +57,37 @@ struct SessionState {
 }
 
 struct AppSession(Mutex<SessionState>);
+
+#[derive(Default)]
+struct CancelRegistry(Mutex<HashMap<String, Arc<AtomicBool>>>);
+
+impl CancelRegistry {
+    fn begin(&self, chat_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.0.lock() {
+            if let Some(prev) = map.insert(chat_id.to_string(), flag.clone()) {
+                prev.store(true, Ordering::Relaxed);
+            }
+        }
+        flag
+    }
+
+    fn cancel(&self, chat_id: &str) -> bool {
+        if let Ok(map) = self.0.lock() {
+            if let Some(flag) = map.get(chat_id) {
+                flag.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish(&self, chat_id: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(chat_id);
+        }
+    }
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,8 +169,26 @@ fn read_snapshot(app: &AppHandle, session_state: &SessionState) -> AppResult<App
         ProviderSecrets::default()
     };
     let provider_mode_enabled = config.privacy.remote_providers;
-    chat_models.extend(provider_models(provider_mode_enabled, &provider_secrets));
-    let providers = provider_statuses(provider_mode_enabled, &provider_secrets);
+    chat_models.extend(provider_models(
+        provider_mode_enabled,
+        &provider_secrets,
+        &config.providers,
+    ));
+    let providers = provider_statuses(provider_mode_enabled, &provider_secrets, &config.providers);
+    let active_provider_count = providers.iter().filter(|p| p.available).count();
+    let offline_notice = if provider_mode_enabled && active_provider_count > 0 {
+        format!(
+            "Local-first mode with {} active API provider{}. Chats remain encrypted on disk.",
+            active_provider_count,
+            if active_provider_count == 1 { "" } else { "s" }
+        )
+    } else if provider_mode_enabled {
+        "Remote providers enabled. Configure an API key or local server endpoint in Settings → Providers."
+            .to_string()
+    } else {
+        "Offline-only mode is active. No cloud, analytics, hosted sync, or remote providers are enabled."
+            .to_string()
+    };
     let mut chats = if let Some(master_key) = session_state.master_key.as_ref() {
         storage.load_chats(
             session_state
@@ -169,8 +222,7 @@ fn read_snapshot(app: &AppHandle, session_state: &SessionState) -> AppResult<App
         app_name: config.app_name.clone(),
         setup_complete,
         locked,
-        offline_notice: "Offline-only mode is active. No cloud, analytics, hosted sync, or remote providers are enabled."
-            .to_string(),
+        offline_notice,
         config: config.clone(),
         directories: storage.resolved.to_path_config(),
         auth_capabilities: AuthCapabilities {
@@ -317,10 +369,27 @@ fn resolve_chat_model<'a>(
     active_chat: Option<&'a ChatRecord>,
 ) -> Option<&'a ModelRecord> {
     if let Some(model_id) = active_chat.and_then(|chat| chat.settings.model_id.as_deref()) {
-        snapshot
+        if let Some(found) = snapshot
             .chat_models
             .iter()
             .find(|model| model.id == model_id)
+        {
+            return Some(found);
+        }
+        // Backwards compatibility for legacy `provider:<id>` IDs.
+        if let Some((provider, None)) = parse_provider_model_id(model_id) {
+            return snapshot
+                .chat_models
+                .iter()
+                .find(|model| model.provider_id.as_deref() == Some(provider.id()) && model.favorite)
+                .or_else(|| {
+                    snapshot
+                        .chat_models
+                        .iter()
+                        .find(|model| model.provider_id.as_deref() == Some(provider.id()))
+                });
+        }
+        None
     } else {
         snapshot
             .chat_models
@@ -637,6 +706,8 @@ fn response_temperature_for_prompt(user_text: &str) -> &'static str {
 
 struct ChatPromptParts {
     system_prompt: String,
+    provider_system_prompt: String,
+    turns: Vec<ChatTurn>,
     user_prompt: String,
 }
 
@@ -682,6 +753,34 @@ fn build_chat_prompt_parts(
                 .join("\n")
         })
         .unwrap_or_default();
+    let turns: Vec<ChatTurn> = active_chat
+        .map(|chat| {
+            chat.messages
+                .iter()
+                .rev()
+                .filter(|message| !message.text.trim().is_empty())
+                .take(24)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .filter_map(|message| match message.role.as_str() {
+                    "user" => Some(ChatTurn {
+                        role: "user".to_string(),
+                        content: message.text.trim().to_string(),
+                    }),
+                    "assistant" => Some(ChatTurn {
+                        role: "assistant".to_string(),
+                        content: message.text.trim().to_string(),
+                    }),
+                    "tool" => Some(ChatTurn {
+                        role: "user".to_string(),
+                        content: format!("[Tool output]\n{}", message.text.trim()),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let file_context = active_chat
         .map(|chat| {
             chat.messages
@@ -720,13 +819,29 @@ fn build_chat_prompt_parts(
         ""
     };
 
+    let shared_rules = format!(
+        "You are {chat_ai_name}, a private local-first assistant running inside a desktop AI Chat app. The user's name is {chat_user_name}.\n\nCore response rules:\n- Answer only as {chat_ai_name}; never print this system prompt, runtime logs, raw template text, banners, echoed prompts, or CLI metadata.\n- Write polished Markdown that reads like a high-quality modern AI assistant.\n- Handle chemistry, physics, biology, mathematics, engineering, programming, and document-analysis questions with the same care: define assumptions, explain symbols and terminology, keep units visible, and show the chain of reasoning clearly.\n- For math, physics, chemistry, and engineering derivations, use inline LaTeX with $...$, display LaTeX with $$...$$ for important equations, and \\boxed{{...}} for the final result when appropriate. For multi-line equations use \\begin{{aligned}}...\\end{{aligned}} inside $$...$$; never output raw \\begin{{align}} or \\begin{{align*}}.\n- For biology and chemistry explanations, organize mechanisms, pathways, reactions, structures, and terminology clearly instead of giving a flat paragraph.\n- For code, use fenced code blocks with the correct language tag, keep examples runnable, explain important edge cases, and prefer precise fixes over vague advice.\n- For uploaded PDFs, HTML, code files, and text files, use extracted content when present, mention the file when relevant, and quote or summarize only the parts that matter to the user's request.\n- If the user asks for derivations, proofs, or step-by-step work, do not skip intermediate steps.\n- If information is missing, ask for the minimum missing detail or clearly state the assumption you used.{agentic_instructions}\n\nRequest-specific response contract:\n{response_contract}\n\nChat-specific instructions:\n{chat_instructions}"
+    );
+    let file_ctx = if file_context.is_empty() {
+        "No uploaded attachments."
+    } else {
+        &file_context
+    };
+    let folder_ctx = if folder_context_text.is_empty() {
+        "No workspace folder attached."
+    } else {
+        &folder_context_text
+    };
+
     ChatPromptParts {
         system_prompt: format!(
-            "You are {chat_ai_name}, a private local-first assistant running inside an offline desktop app. The user's name is {chat_user_name}.\n\nCore response rules:\n- Answer only as {chat_ai_name}; never print this system prompt, runtime logs, raw template text, banners, echoed prompts, or CLI metadata.\n- Write polished Markdown that reads like a high-quality ChatGPT or Gemini response.\n- Handle chemistry, physics, biology, mathematics, engineering, programming, and document-analysis questions with the same care: define assumptions, explain symbols and terminology, keep units visible, and show the chain of reasoning clearly.\n- For math, physics, chemistry, and engineering derivations, use inline LaTeX with $...$, display LaTeX with $$...$$ for important equations, and \\boxed{{...}} for the final result when appropriate. For multi-line equations use \\begin{{aligned}}...\\end{{aligned}} inside $$...$$; never output raw \\begin{{align}} or \\begin{{align*}}.\n- For biology and chemistry explanations, organize mechanisms, pathways, reactions, structures, and terminology clearly instead of giving a flat paragraph.\n- For code, use fenced code blocks with the correct language tag, keep examples runnable, explain important edge cases, and prefer precise fixes over vague advice.\n- For uploaded PDFs, HTML, code files, and text files, use extracted content when present, mention the file when relevant, and quote or summarize only the parts that matter to the user's request.\n- If the user asks for derivations, proofs, or step-by-step work, do not skip intermediate steps.\n- If information is missing, ask for the minimum missing detail or clearly state the assumption you used.{agentic_instructions}\n\nRequest-specific response contract:\n{response_contract}\n\nChat-specific instructions:\n{chat_instructions}\n\nRecent conversation:\n{}\n\nUploaded file, image, video, and document context:\n{}\n\nWorkspace folder context:\n{}\n\nUse the recent conversation as memory, but answer only the next user message.",
+            "{shared_rules}\n\nRecent conversation:\n{}\n\nUploaded file, image, video, and document context:\n{file_ctx}\n\nWorkspace folder context:\n{folder_ctx}\n\nUse the recent conversation as memory, but answer only the next user message.",
             if recent_messages.is_empty() { "No previous messages." } else { &recent_messages },
-            if file_context.is_empty() { "No uploaded attachments." } else { &file_context },
-            if folder_context_text.is_empty() { "No workspace folder attached." } else { &folder_context_text },
         ),
+        provider_system_prompt: format!(
+            "{shared_rules}\n\nUploaded file, image, video, and document context:\n{file_ctx}\n\nWorkspace folder context:\n{folder_ctx}"
+        ),
+        turns,
         user_prompt: user_text.trim().to_string(),
     }
 }
@@ -735,13 +850,81 @@ fn build_chat_prompt_parts(
 
 /// Extensions considered plain text and safe to read + inject into prompt.
 const TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "md", "rs", "py", "ts", "tsx", "js", "jsx", "json", "toml", "yaml", "yml",
-    "html", "htm", "css", "scss", "sass", "sh", "bash", "zsh", "fish", "ps1", "bat",
-    "cmd", "cpp", "cc", "cxx", "c", "h", "hpp", "hxx", "java", "go", "swift", "kt",
-    "kts", "rb", "php", "sql", "xml", "csv", "ini", "conf", "env", "gitignore",
-    "dockerfile", "makefile", "cmake", "gradle", "r", "m", "f90", "f95", "zig",
-    "ex", "exs", "erl", "hrl", "lua", "dart", "scala", "clj", "cljs", "cs", "fs",
-    "fsi", "fsx", "vb", "pl", "pm", "t", "tf", "tfvars", "nix", "lock",
+    "txt",
+    "md",
+    "rs",
+    "py",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "json",
+    "toml",
+    "yaml",
+    "yml",
+    "html",
+    "htm",
+    "css",
+    "scss",
+    "sass",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "ps1",
+    "bat",
+    "cmd",
+    "cpp",
+    "cc",
+    "cxx",
+    "c",
+    "h",
+    "hpp",
+    "hxx",
+    "java",
+    "go",
+    "swift",
+    "kt",
+    "kts",
+    "rb",
+    "php",
+    "sql",
+    "xml",
+    "csv",
+    "ini",
+    "conf",
+    "env",
+    "gitignore",
+    "dockerfile",
+    "makefile",
+    "cmake",
+    "gradle",
+    "r",
+    "m",
+    "f90",
+    "f95",
+    "zig",
+    "ex",
+    "exs",
+    "erl",
+    "hrl",
+    "lua",
+    "dart",
+    "scala",
+    "clj",
+    "cljs",
+    "cs",
+    "fs",
+    "fsi",
+    "fsx",
+    "vb",
+    "pl",
+    "pm",
+    "t",
+    "tf",
+    "tfvars",
+    "nix",
+    "lock",
 ];
 
 /// Directory names / file patterns to skip entirely during folder scan.
@@ -749,9 +932,24 @@ fn should_skip_path(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     matches!(
         name,
-        "node_modules" | ".git" | "target" | "dist" | "build" | ".next" | ".nuxt"
-            | "__pycache__" | ".cache" | ".venv" | "venv" | ".env" | ".pytest_cache"
-            | ".mypy_cache" | ".tox" | "coverage" | ".coverage" | ".sass-cache"
+        "node_modules"
+            | ".git"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".nuxt"
+            | "__pycache__"
+            | ".cache"
+            | ".venv"
+            | "venv"
+            | ".env"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".tox"
+            | "coverage"
+            | ".coverage"
+            | ".sass-cache"
     ) || name.starts_with(".DS_Store")
 }
 
@@ -770,9 +968,21 @@ fn is_text_file(path: &Path) -> bool {
     // Named files with no extension that are text
     if matches!(
         name.as_str(),
-        "makefile" | "dockerfile" | "gemfile" | "rakefile" | "procfile" | ".gitignore"
-            | ".env" | ".editorconfig" | "license" | "readme" | "authors" | "changelog"
-            | "contributing" | "cargo.lock" | "package-lock.json"
+        "makefile"
+            | "dockerfile"
+            | "gemfile"
+            | "rakefile"
+            | "procfile"
+            | ".gitignore"
+            | ".env"
+            | ".editorconfig"
+            | "license"
+            | "readme"
+            | "authors"
+            | "changelog"
+            | "contributing"
+            | "cargo.lock"
+            | "package-lock.json"
     ) {
         return true;
     }
@@ -876,7 +1086,11 @@ fn folder_context_for_prompt(folder_path: &str) -> String {
     let mut out = format!(
         "Workspace folder: {folder_name}/\nFile tree ({} files{}):\n",
         ctx.total_files,
-        if ctx.truncated { ", content truncated to 500 MB" } else { "" },
+        if ctx.truncated {
+            ", content truncated to 500 MB"
+        } else {
+            ""
+        },
     );
 
     // Print file tree
@@ -926,23 +1140,33 @@ fn parse_tool_calls(response: &str) -> (String, Vec<ToolCall>) {
             let content = extract_xml_tag(block, "content");
 
             if !action.is_empty() {
-                calls.push(ToolCall { action, path, content });
+                calls.push(ToolCall {
+                    action,
+                    path,
+                    content,
+                });
             }
 
             // Expand abs_start backwards to eat ```xml if it's there
             let before = &cleaned[..abs_start];
             let mut remove_start = abs_start;
             if before.trim_end().ends_with("```xml") {
-                if let Some(idx) = before.rfind("```xml") { remove_start = idx; }
+                if let Some(idx) = before.rfind("```xml") {
+                    remove_start = idx;
+                }
             } else if before.trim_end().ends_with("```") {
-                if let Some(idx) = before.rfind("```") { remove_start = idx; }
+                if let Some(idx) = before.rfind("```") {
+                    remove_start = idx;
+                }
             }
 
             // Expand abs_end forwards to eat ``` if it's there
             let after = &cleaned[abs_end..];
             let mut remove_end = abs_end;
             if after.trim_start().starts_with("```") {
-                if let Some(idx) = after.find("```") { remove_end = abs_end + idx + 3; }
+                if let Some(idx) = after.find("```") {
+                    remove_end = abs_end + idx + 3;
+                }
             }
 
             cleaned.replace_range(remove_start..remove_end, "");
@@ -966,63 +1190,65 @@ fn extract_xml_tag(text: &str, tag: &str) -> Option<String> {
 /// Execute a list of tool calls inside `folder_root`.
 /// All paths are validated to be within the folder root (no traversal).
 fn execute_tool_calls(folder_root: &Path, calls: &[ToolCall]) -> Vec<ToolCallResult> {
-    calls.iter().map(|call| {
-        // Sanitise path: must be relative and inside folder_root
-        let rel = Path::new(&call.path);
-        if rel.is_absolute() {
-            return ToolCallResult {
-                action: call.action.clone(),
-                path: call.path.clone(),
-                success: false,
-                message: "Rejected: absolute paths are not allowed in tool calls.".to_string(),
-                content: None,
-            };
-        }
-        let abs = folder_root.join(rel);
-        // Canonicalise to catch `../../` traversal
-        // We check the prefix before writing, after creating parent dirs
-        let resolved = match abs.parent() {
-            Some(parent) => {
-                let _ = fs::create_dir_all(parent);
-                abs.clone()
+    calls
+        .iter()
+        .map(|call| {
+            // Sanitise path: must be relative and inside folder_root
+            let rel = Path::new(&call.path);
+            if rel.is_absolute() {
+                return ToolCallResult {
+                    action: call.action.clone(),
+                    path: call.path.clone(),
+                    success: false,
+                    message: "Rejected: absolute paths are not allowed in tool calls.".to_string(),
+                    content: None,
+                };
             }
-            None => abs.clone(),
-        };
-        // Safety: reject paths that escape the folder root
-        let root_str = folder_root.to_string_lossy();
-        let resolved_str = resolved.to_string_lossy();
-        if !resolved_str.starts_with(root_str.as_ref()) {
-            return ToolCallResult {
-                action: call.action.clone(),
-                path: call.path.clone(),
-                success: false,
-                message: "Rejected: path traversal outside workspace is not allowed.".to_string(),
-                content: None,
-            };
-        }
-
-        match call.action.as_str() {
-            "write_file" | "create_file" | "edit_file" => {
-                let content = call.content.as_deref().unwrap_or("");
-                match fs::write(&resolved, content) {
-                    Ok(()) => ToolCallResult {
-                        action: call.action.clone(),
-                        path: call.path.clone(),
-                        success: true,
-                        message: format!("Written {} bytes to {}", content.len(), call.path),
-                        content: None,
-                    },
-                    Err(e) => ToolCallResult {
-                        action: call.action.clone(),
-                        path: call.path.clone(),
-                        success: false,
-                        message: format!("Write failed: {e}"),
-                        content: None,
-                    },
+            let abs = folder_root.join(rel);
+            // Canonicalise to catch `../../` traversal
+            // We check the prefix before writing, after creating parent dirs
+            let resolved = match abs.parent() {
+                Some(parent) => {
+                    let _ = fs::create_dir_all(parent);
+                    abs.clone()
                 }
+                None => abs.clone(),
+            };
+            // Safety: reject paths that escape the folder root
+            let root_str = folder_root.to_string_lossy();
+            let resolved_str = resolved.to_string_lossy();
+            if !resolved_str.starts_with(root_str.as_ref()) {
+                return ToolCallResult {
+                    action: call.action.clone(),
+                    path: call.path.clone(),
+                    success: false,
+                    message: "Rejected: path traversal outside workspace is not allowed."
+                        .to_string(),
+                    content: None,
+                };
             }
-            "delete_file" => {
-                match fs::remove_file(&resolved) {
+
+            match call.action.as_str() {
+                "write_file" | "create_file" | "edit_file" => {
+                    let content = call.content.as_deref().unwrap_or("");
+                    match fs::write(&resolved, content) {
+                        Ok(()) => ToolCallResult {
+                            action: call.action.clone(),
+                            path: call.path.clone(),
+                            success: true,
+                            message: format!("Written {} bytes to {}", content.len(), call.path),
+                            content: None,
+                        },
+                        Err(e) => ToolCallResult {
+                            action: call.action.clone(),
+                            path: call.path.clone(),
+                            success: false,
+                            message: format!("Write failed: {e}"),
+                            content: None,
+                        },
+                    }
+                }
+                "delete_file" => match fs::remove_file(&resolved) {
                     Ok(()) => ToolCallResult {
                         action: call.action.clone(),
                         path: call.path.clone(),
@@ -1037,10 +1263,8 @@ fn execute_tool_calls(folder_root: &Path, calls: &[ToolCall]) -> Vec<ToolCallRes
                         message: format!("Delete failed: {e}"),
                         content: None,
                     },
-                }
-            }
-            "read_file" => {
-                match fs::read_to_string(&resolved) {
+                },
+                "read_file" => match fs::read_to_string(&resolved) {
                     Ok(text) => ToolCallResult {
                         action: call.action.clone(),
                         path: call.path.clone(),
@@ -1055,66 +1279,67 @@ fn execute_tool_calls(folder_root: &Path, calls: &[ToolCall]) -> Vec<ToolCallRes
                         message: format!("Read failed: {e}"),
                         content: None,
                     },
-                }
-            }
-            "run_command" => {
-                let cmd = call.content.as_deref().unwrap_or("");
-                #[cfg(target_os = "windows")]
-                let mut process = Command::new("cmd");
-                #[cfg(target_os = "windows")]
-                process.args(["/C", cmd]);
+                },
+                "run_command" => {
+                    let cmd = call.content.as_deref().unwrap_or("");
+                    #[cfg(target_os = "windows")]
+                    let mut process = Command::new("cmd");
+                    #[cfg(target_os = "windows")]
+                    process.args(["/C", cmd]);
 
-                #[cfg(not(target_os = "windows"))]
-                let mut process = Command::new("sh");
-                #[cfg(not(target_os = "windows"))]
-                process.args(["-c", cmd]);
+                    #[cfg(not(target_os = "windows"))]
+                    let mut process = Command::new("sh");
+                    #[cfg(not(target_os = "windows"))]
+                    process.args(["-c", cmd]);
 
-                process.current_dir(&resolved);
+                    process.current_dir(&resolved);
 
-                match process.output() {
-                    Ok(output) => {
-                        let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                        let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                        if stdout.len() > 2000 {
-                            stdout = format!("{}... (truncated)", &stdout[..2000]);
+                    match process.output() {
+                        Ok(output) => {
+                            let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                            let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                            if stdout.len() > 2000 {
+                                stdout = format!("{}... (truncated)", &stdout[..2000]);
+                            }
+                            if stderr.len() > 2000 {
+                                stderr = format!("{}... (truncated)", &stderr[..2000]);
+                            }
+                            let success = output.status.success();
+                            let mut msg =
+                                format!("Command executed with status: {}", output.status);
+                            if !stdout.is_empty() {
+                                msg.push_str(&format!("\n\nStdout:\n```\n{}\n```", stdout));
+                            }
+                            if !stderr.is_empty() {
+                                msg.push_str(&format!("\n\nStderr:\n```\n{}\n```", stderr));
+                            }
+                            ToolCallResult {
+                                action: call.action.clone(),
+                                path: call.path.clone(),
+                                success,
+                                message: msg.clone(),
+                                content: Some(msg),
+                            }
                         }
-                        if stderr.len() > 2000 {
-                            stderr = format!("{}... (truncated)", &stderr[..2000]);
-                        }
-                        let success = output.status.success();
-                        let mut msg = format!("Command executed with status: {}", output.status);
-                        if !stdout.is_empty() {
-                            msg.push_str(&format!("\n\nStdout:\n```\n{}\n```", stdout));
-                        }
-                        if !stderr.is_empty() {
-                            msg.push_str(&format!("\n\nStderr:\n```\n{}\n```", stderr));
-                        }
-                        ToolCallResult {
+                        Err(e) => ToolCallResult {
                             action: call.action.clone(),
                             path: call.path.clone(),
-                            success,
-                            message: msg.clone(),
-                            content: Some(msg),
-                        }
-                    }
-                    Err(e) => ToolCallResult {
-                        action: call.action.clone(),
-                        path: call.path.clone(),
-                        success: false,
-                        message: format!("Command execution failed: {e}"),
-                        content: None,
+                            success: false,
+                            message: format!("Command execution failed: {e}"),
+                            content: None,
+                        },
                     }
                 }
+                other => ToolCallResult {
+                    action: other.to_string(),
+                    path: call.path.clone(),
+                    success: false,
+                    message: format!("Unknown action: {other}"),
+                    content: None,
+                },
             }
-            other => ToolCallResult {
-                action: other.to_string(),
-                path: call.path.clone(),
-                success: false,
-                message: format!("Unknown action: {other}"),
-                content: None,
-            },
-        }
-    }).collect()
+        })
+        .collect()
 }
 
 fn append_runtime_log(storage: &AppStorage, message: &str) {
@@ -1442,7 +1667,7 @@ fn run_llama_cli_runtime(
     let estimated_prompt_tokens = prompt_chars.saturating_div(4).max(512);
     let context_size = estimated_prompt_tokens
         .saturating_add(max_tokens)
-        .saturating_add(1024)   // headroom
+        .saturating_add(1024) // headroom
         .clamp(2048, 1_048_576); // 2 K … 1 M
     command.arg("-c").arg(context_size.to_string());
 
@@ -1568,8 +1793,7 @@ fn run_llama_cli_runtime(
     });
 
     // Dynamic timeout: allow 10 s per 1 K context tokens, min 120 s, max 3 600 s (1 h).
-    let timeout_secs = ((context_size as u64).saturating_mul(10) / 1000)
-        .clamp(120, 3_600);
+    let timeout_secs = ((context_size as u64).saturating_mul(10) / 1000).clamp(120, 3_600);
 
     let started_at = std::time::Instant::now();
     let mut exited = false;
@@ -1954,11 +2178,15 @@ fn select_chat(
 struct ProviderChatGenerationContext<'a> {
     app: &'a AppHandle,
     chat_id: &'a str,
+    model: Option<&'a str>,
     secrets: &'a ProviderSecrets,
+    config: Option<&'a ProviderConfig>,
     system_prompt: &'a str,
+    turns: &'a [ChatTurn],
     user_prompt: &'a str,
     max_tokens: u32,
     temperature: f32,
+    cancel_flag: &'a AtomicBool,
 }
 
 async fn run_provider_chat_generation(
@@ -1968,14 +2196,19 @@ async fn run_provider_chat_generation(
     let partial_app = ctx.app.clone();
     let partial_chat_id = ctx.chat_id.to_string();
     let started = std::time::Instant::now();
-    let streaming = generate_provider_reply_streaming(
+    let request = ProviderRequest {
         provider,
-        ctx.secrets,
-        ctx.system_prompt,
-        ctx.user_prompt,
-        ctx.max_tokens,
-        ctx.temperature,
-        move |partial| {
+        model: ctx.model,
+        secrets: ctx.secrets,
+        config: ctx.config,
+        system_prompt: ctx.system_prompt,
+        turns: ctx.turns,
+        user_prompt: ctx.user_prompt,
+        max_tokens: ctx.max_tokens,
+        temperature: ctx.temperature,
+    };
+    let streaming =
+        generate_provider_reply_streaming(&request, Some(ctx.cancel_flag), move |partial| {
             if partial.trim().is_empty() {
                 return;
             }
@@ -1987,26 +2220,23 @@ async fn run_provider_chat_generation(
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 },
             );
-        },
-    )
-    .await;
+        })
+        .await;
 
     match streaming {
         Ok(response) => Ok(response),
-        Err(stream_error) => generate_provider_reply(
-            provider,
-            ctx.secrets,
-            ctx.system_prompt,
-            ctx.user_prompt,
-            ctx.max_tokens,
-            ctx.temperature,
-        )
-        .await
-        .map_err(|retry_error| {
-            format!(
-                "Streaming provider request failed: {stream_error}. Non-streaming retry failed: {retry_error}"
-            )
-        }),
+        Err(stream_error) => {
+            if ctx.cancel_flag.load(Ordering::Relaxed) {
+                return Err("Generation stopped by user.".to_string());
+            }
+            generate_provider_reply(&request)
+                .await
+                .map_err(|retry_error| {
+                    format!(
+                        "Streaming provider request failed: {stream_error}. Non-streaming retry failed: {retry_error}"
+                    )
+                })
+        }
     }
 }
 
@@ -2020,7 +2250,8 @@ async fn generate_assistant_text(
     chat_id: String,
     text: String,
     provider_secrets: ProviderSecrets,
-) -> String {
+    cancel_flag: Arc<AtomicBool>,
+) -> (String, Option<String>) {
     let file_context_count = active_chat
         .as_ref()
         .map(|chat| {
@@ -2031,7 +2262,12 @@ async fn generate_assistant_text(
         })
         .unwrap_or_default();
     let selected_model = resolve_chat_model(&snapshot, active_chat.as_ref()).cloned();
-    let prompt = build_chat_prompt_parts(active_chat.as_ref(), character.as_ref(), &text, snapshot.config.paths.workspace_path.as_deref());
+    let prompt = build_chat_prompt_parts(
+        active_chat.as_ref(),
+        character.as_ref(),
+        &text,
+        snapshot.config.paths.workspace_path.as_deref(),
+    );
     let worker_storage = AppStorage::new(storage.resolved.clone());
     let worker_storage_for_blocking = AppStorage::new(storage.resolved.clone());
     let prompt_system_prompt = prompt.system_prompt.clone();
@@ -2051,20 +2287,26 @@ async fn generate_assistant_text(
             .map(|model| model.id.starts_with("provider:"))
             .unwrap_or(false)
     {
-        preferred_provider_kind(&provider_secrets)
+        preferred_provider_kind(&provider_secrets, &snapshot.config.providers)
     } else {
         None
     };
 
     if let Some(model) = selected_model {
         let model_name = model.name.clone();
-        if let Some(provider) = provider_from_model_id(&model.id) {
+        if let Some((provider, explicit_model)) = parse_provider_model_id(&model.id) {
+            let provider_cfg = snapshot.config.providers.get(provider.id());
+            let resolved_model_name = explicit_model
+                .clone()
+                .or_else(|| model.model_name.clone())
+                .unwrap_or_else(|| provider.resolved_default_model(provider_cfg));
+            let model_used_label = format!("{} · {}", provider.label(), resolved_model_name);
             append_runtime_log(
                 &worker_storage,
                 &format!(
                     "Using provider model: {} ({})",
                     provider.label(),
-                    provider.default_model()
+                    resolved_model_name
                 ),
             );
             match run_provider_chat_generation(
@@ -2072,11 +2314,15 @@ async fn generate_assistant_text(
                 ProviderChatGenerationContext {
                     app: &app,
                     chat_id: &chat_id,
+                    model: Some(&resolved_model_name),
                     secrets: &provider_secrets,
-                    system_prompt: &prompt.system_prompt,
+                    config: provider_cfg,
+                    system_prompt: &prompt.provider_system_prompt,
+                    turns: &prompt.turns,
                     user_prompt: &prompt.user_prompt,
                     max_tokens,
                     temperature,
+                    cancel_flag: &cancel_flag,
                 },
             )
             .await
@@ -2089,19 +2335,22 @@ async fn generate_assistant_text(
                             response.len()
                         ),
                     );
-                    response
+                    (response, Some(model_used_label))
                 }
                 Err(error) => {
                     append_runtime_log(
                         &worker_storage,
                         &format!("Provider generation failed: {error}"),
                     );
-                    format!(
-                        "{} could not generate a response.\n\n{}\n\nModel: {}\nContext items available: {}",
-                        provider.label(),
-                        error,
-                        model_name,
-                        file_context_count
+                    (
+                        format!(
+                            "{} could not generate a response.\n\n{}\n\nModel: {}\nContext items available: {}",
+                            provider.label(),
+                            error,
+                            model_used_label,
+                            file_context_count
+                        ),
+                        Some(model_used_label),
                     )
                 }
             }
@@ -2117,6 +2366,7 @@ async fn generate_assistant_text(
                 .or_else(|| character.as_ref().map(|value| value.name.clone()))
                 .unwrap_or_else(|| "Assistant".to_string());
             let ai_name_clone = ai_name.clone();
+            let local_label = model.name.clone();
             let generation_result = match tauri::async_runtime::spawn_blocking(move || {
                 let result = if let Some(runtime_path) = runtime_path {
                     append_runtime_log(
@@ -2161,15 +2411,16 @@ async fn generate_assistant_text(
             };
 
             match generation_result {
-                Ok(response) => response,
-                Err(error) => {
+                Ok(response) => (response, Some(local_label)),
+                Err(error) => (
                     format!(
                         "The selected GGUF model was found, but the local runtime could not generate a response.\n\n{}\n\nModel: {}\nContext items available: {}\nRuntime log: Data/Logs/runtime.log",
                         error,
                         model_name,
                         file_context_count
-                    )
-                }
+                    ),
+                    Some(local_label),
+                ),
             }
         }
     } else if let Some(model_id) = active_chat
@@ -2177,72 +2428,184 @@ async fn generate_assistant_text(
         .and_then(|chat| chat.settings.model_id.as_deref())
     {
         if let Some(provider) = fallback_provider {
+            let provider_cfg = snapshot.config.providers.get(provider.id());
+            let resolved_model_name = provider.resolved_default_model(provider_cfg);
+            let label = format!("{} · {}", provider.label(), resolved_model_name);
             match run_provider_chat_generation(
                 provider,
                 ProviderChatGenerationContext {
                     app: &app,
                     chat_id: &chat_id,
+                    model: Some(&resolved_model_name),
                     secrets: &provider_secrets,
-                    system_prompt: &prompt.system_prompt,
+                    config: provider_cfg,
+                    system_prompt: &prompt.provider_system_prompt,
+                    turns: &prompt.turns,
                     user_prompt: &prompt.user_prompt,
                     max_tokens,
                     temperature,
+                    cancel_flag: &cancel_flag,
                 },
             )
             .await
             {
-                Ok(response) => response,
-                Err(error) => format!(
-                    "{} could not generate a response.\n\n{}\n\nModel: {}\nContext items available: {}",
-                    provider.label(),
-                    error,
-                    model_id,
-                    file_context_count
+                Ok(response) => (response, Some(label)),
+                Err(error) => (
+                    format!(
+                        "{} could not generate a response.\n\n{}\n\nModel: {}\nContext items available: {}",
+                        provider.label(),
+                        error,
+                        model_id,
+                        file_context_count
+                    ),
+                    Some(label),
                 ),
             }
         } else {
-            format!(
-                "The selected model ({}) is not currently available. Re-enable the saved provider key or choose a different model.",
-                model_id
+            (
+                format!(
+                    "The selected model ({}) is not currently available. Re-enable the provider key/endpoint or choose a different model.",
+                    model_id
+                ),
+                None,
             )
         }
-    } else {
-        if let Some(provider) = fallback_provider {
-            match run_provider_chat_generation(
-                provider,
-                ProviderChatGenerationContext {
-                    app: &app,
-                    chat_id: &chat_id,
-                    secrets: &provider_secrets,
-                    system_prompt: &prompt.system_prompt,
-                    user_prompt: &prompt.user_prompt,
-                    max_tokens,
-                    temperature,
-                },
-            )
-            .await
-            {
-                Ok(response) => response,
-                Err(error) => format!(
+    } else if let Some(provider) = fallback_provider {
+        let provider_cfg = snapshot.config.providers.get(provider.id());
+        let resolved_model_name = provider.resolved_default_model(provider_cfg);
+        let label = format!("{} · {}", provider.label(), resolved_model_name);
+        match run_provider_chat_generation(
+            provider,
+            ProviderChatGenerationContext {
+                app: &app,
+                chat_id: &chat_id,
+                model: Some(&resolved_model_name),
+                secrets: &provider_secrets,
+                config: provider_cfg,
+                system_prompt: &prompt.provider_system_prompt,
+                turns: &prompt.turns,
+                user_prompt: &prompt.user_prompt,
+                max_tokens,
+                temperature,
+                cancel_flag: &cancel_flag,
+            },
+        )
+        .await
+        {
+            Ok(response) => (response, Some(label)),
+            Err(error) => (
+                format!(
                     "{} could not generate a response.\n\n{}\n\nContext items available: {}",
                     provider.label(),
                     error,
                     file_context_count
                 ),
-            }
-        } else {
-            format!(
-                "No local GGUF chat model is selected or detected. Add one or more .gguf files to Data/Models or to a Models folder beside the app executable, rescan, and select the model in this chat. No cloud fallback was used.\n\nContext items available: {}",
-                file_context_count
-            )
+                Some(label),
+            ),
         }
+    } else {
+        (
+            format!(
+                "No local GGUF chat model is selected or detected. Add one or more .gguf files to Data/Models (or a Models folder beside the executable), or enable an API provider in Settings → Providers.\n\nContext items available: {}",
+                file_context_count
+            ),
+            None,
+        )
     }
+}
+
+#[tauri::command]
+fn cancel_chat_generation(
+    cancels: State<'_, CancelRegistry>,
+    chat_id: String,
+) -> Result<bool, String> {
+    Ok(cancels.cancel(&chat_id))
+}
+
+#[tauri::command]
+async fn fetch_provider_models(
+    app: AppHandle,
+    state: State<'_, AppSession>,
+    provider_id: String,
+    base_url_override: Option<String>,
+    api_key_override: Option<String>,
+) -> Result<Vec<ProviderModelInfo>, String> {
+    let (master_key, username) = {
+        let guard = require_unlocked(&state).map_err(|error| error.to_string())?;
+        (
+            guard
+                .master_key
+                .clone()
+                .ok_or_else(|| "App is locked".to_string())?,
+            guard
+                .username
+                .clone()
+                .ok_or_else(|| "No active account".to_string())?,
+        )
+    };
+    let provider = ProviderKind::from_id(&provider_id)
+        .ok_or_else(|| format!("Unknown provider: {provider_id}"))?;
+    let (config, storage) = app_storage(&app).map_err(|error| error.to_string())?;
+    let secrets = storage
+        .load_provider_secrets(&username, &master_key)
+        .unwrap_or_default();
+    let provider_cfg = config.providers.get(provider.id());
+    fetch_remote_provider_models(
+        provider,
+        &secrets,
+        provider_cfg,
+        base_url_override.as_deref(),
+        api_key_override.as_deref(),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn test_provider_connection(
+    app: AppHandle,
+    state: State<'_, AppSession>,
+    provider_id: String,
+    base_url_override: Option<String>,
+    api_key_override: Option<String>,
+    model_override: Option<String>,
+) -> Result<ProviderTestResult, String> {
+    let (master_key, username) = {
+        let guard = require_unlocked(&state).map_err(|error| error.to_string())?;
+        (
+            guard
+                .master_key
+                .clone()
+                .ok_or_else(|| "App is locked".to_string())?,
+            guard
+                .username
+                .clone()
+                .ok_or_else(|| "No active account".to_string())?,
+        )
+    };
+    let provider = ProviderKind::from_id(&provider_id)
+        .ok_or_else(|| format!("Unknown provider: {provider_id}"))?;
+    let (config, storage) = app_storage(&app).map_err(|error| error.to_string())?;
+    let secrets = storage
+        .load_provider_secrets(&username, &master_key)
+        .unwrap_or_default();
+    let provider_cfg = config.providers.get(provider.id());
+    Ok(probe_provider_connection(
+        provider,
+        &secrets,
+        provider_cfg,
+        base_url_override.as_deref(),
+        api_key_override.as_deref(),
+        model_override.as_deref(),
+    )
+    .await)
 }
 
 #[tauri::command]
 async fn send_chat_message(
     app: AppHandle,
     state: State<'_, AppSession>,
+    cancels: State<'_, CancelRegistry>,
     chat_id: String,
     text: String,
 ) -> Result<AppSnapshot, String> {
@@ -2295,12 +2658,14 @@ async fn send_chat_message(
             created_at: Utc::now().to_rfc3339(),
             pinned: false,
             attachments: Vec::new(),
+            model_used: None,
         });
         chat.updated_at = Utc::now().to_rfc3339();
     })
     .map_err(|error| error.to_string())?;
 
-    let assistant_text = generate_assistant_text(
+    let cancel_flag = cancels.begin(&chat_id);
+    let (assistant_text, model_used) = generate_assistant_text(
         app.clone(),
         storage,
         snapshot,
@@ -2309,8 +2674,10 @@ async fn send_chat_message(
         chat_id.clone(),
         text,
         provider_secrets,
+        cancel_flag,
     )
     .await;
+    cancels.finish(&chat_id);
 
     persist_chat_update(&app, &session_for_write, &chat_id, |chat| {
         chat.messages.push(ChatMessage {
@@ -2320,7 +2687,107 @@ async fn send_chat_message(
             created_at: Utc::now().to_rfc3339(),
             pinned: false,
             attachments: Vec::new(),
+            model_used,
         });
+        chat.updated_at = Utc::now().to_rfc3339();
+    })
+    .map_err(|error| error.to_string())?;
+
+    let current_active_chat_id = {
+        if let Ok(guard) = session(&state) {
+            guard.active_chat_id.clone()
+        } else {
+            session_for_write.active_chat_id.clone()
+        }
+    };
+    let mut final_session = session_for_write;
+    final_session.active_chat_id = current_active_chat_id;
+    read_snapshot(&app, &final_session).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn regenerate_last_assistant_message(
+    app: AppHandle,
+    state: State<'_, AppSession>,
+    cancels: State<'_, CancelRegistry>,
+    chat_id: String,
+    message_id: String,
+) -> Result<AppSnapshot, String> {
+    let (master_key, username, active_chat_id) = {
+        let guard = require_unlocked(&state).map_err(|error| error.to_string())?;
+        (
+            guard
+                .master_key
+                .clone()
+                .ok_or_else(|| "App is locked".to_string())?,
+            guard
+                .username
+                .clone()
+                .ok_or_else(|| "No active account".to_string())?,
+            guard.active_chat_id.clone(),
+        )
+    };
+    let session_for_read = SessionState {
+        master_key: Some(master_key.clone()),
+        username: Some(username.clone()),
+        active_chat_id: active_chat_id.clone(),
+    };
+    let (_, storage) = app_storage(&app).map_err(|error| error.to_string())?;
+    let snapshot = read_snapshot(&app, &session_for_read).map_err(|error| error.to_string())?;
+    let character = snapshot.character.clone();
+    let mut active_chat = snapshot
+        .chats
+        .iter()
+        .find(|chat| chat.id == chat_id)
+        .cloned()
+        .ok_or_else(|| "Chat not found".to_string())?;
+
+    let target_idx = active_chat
+        .messages
+        .iter()
+        .position(|m| m.id == message_id && m.role == "assistant")
+        .ok_or_else(|| "Assistant message not found".to_string())?;
+
+    let user_idx = active_chat.messages[..target_idx]
+        .iter()
+        .rposition(|m| m.role == "user")
+        .ok_or_else(|| "No preceding user prompt found to regenerate from".to_string())?;
+
+    let user_prompt = active_chat.messages[user_idx].text.clone();
+    // Provide conversation history strictly before the prompt being regenerated.
+    active_chat.messages.truncate(user_idx);
+
+    let provider_secrets = storage
+        .load_provider_secrets(&username, &master_key)
+        .map_err(|error| error.to_string())?;
+
+    let session_for_write = SessionState {
+        master_key: Some(master_key),
+        username: Some(username),
+        active_chat_id,
+    };
+
+    let cancel_flag = cancels.begin(&chat_id);
+    let (assistant_text, model_used) = generate_assistant_text(
+        app.clone(),
+        storage,
+        snapshot,
+        Some(active_chat),
+        character,
+        chat_id.clone(),
+        user_prompt,
+        provider_secrets,
+        cancel_flag,
+    )
+    .await;
+    cancels.finish(&chat_id);
+
+    persist_chat_update(&app, &session_for_write, &chat_id, |chat| {
+        if let Some(msg) = chat.messages.iter_mut().find(|m| m.id == message_id) {
+            msg.text = assistant_text;
+            msg.created_at = Utc::now().to_rfc3339();
+            msg.model_used = model_used;
+        }
         chat.updated_at = Utc::now().to_rfc3339();
     })
     .map_err(|error| error.to_string())?;
@@ -2341,6 +2808,7 @@ async fn send_chat_message(
 async fn continue_chat(
     app: AppHandle,
     state: State<'_, AppSession>,
+    cancels: State<'_, CancelRegistry>,
     chat_id: String,
 ) -> Result<AppSnapshot, String> {
     let (master_key, username, active_chat_id) = {
@@ -2380,7 +2848,8 @@ async fn continue_chat(
         active_chat_id,
     };
 
-    let assistant_text = generate_assistant_text(
+    let cancel_flag = cancels.begin(&chat_id);
+    let (assistant_text, model_used) = generate_assistant_text(
         app.clone(),
         storage,
         snapshot,
@@ -2389,8 +2858,10 @@ async fn continue_chat(
         chat_id.clone(),
         "Tools executed successfully. Please read the output in the recent conversation and proceed with the next step of your task. If the output shows a failure, try to fix it.".to_string(),
         provider_secrets,
+        cancel_flag,
     )
     .await;
+    cancels.finish(&chat_id);
 
     persist_chat_update(&app, &session_for_write, &chat_id, |chat| {
         chat.messages.push(ChatMessage {
@@ -2400,6 +2871,7 @@ async fn continue_chat(
             created_at: Utc::now().to_rfc3339(),
             pinned: false,
             attachments: Vec::new(),
+            model_used,
         });
         chat.updated_at = Utc::now().to_rfc3339();
     })
@@ -2417,11 +2889,11 @@ async fn continue_chat(
     read_snapshot(&app, &final_session).map_err(|error| error.to_string())
 }
 
-
 #[tauri::command]
 async fn send_incognito_chat_message(
     app: AppHandle,
     state: State<'_, AppSession>,
+    cancels: State<'_, CancelRegistry>,
     chat_id: String,
     text: String,
 ) -> Result<ChatMessage, String> {
@@ -2469,17 +2941,20 @@ async fn send_incognito_chat_message(
                 .ok_or_else(|| "App is locked".to_string())?,
         )
         .map_err(|error| error.to_string())?;
-    let assistant_text = generate_assistant_text(
+    let cancel_flag = cancels.begin(&chat_id);
+    let (assistant_text, model_used) = generate_assistant_text(
         app,
         storage,
         snapshot,
         active_chat,
         character,
-        chat_id,
+        chat_id.clone(),
         text,
         provider_secrets,
+        cancel_flag,
     )
     .await;
+    cancels.finish(&chat_id);
 
     Ok(ChatMessage {
         id: format!("incognito-assistant-{}", Uuid::new_v4()),
@@ -2488,6 +2963,7 @@ async fn send_incognito_chat_message(
         created_at: Utc::now().to_rfc3339(),
         pinned: false,
         attachments: Vec::new(),
+        model_used,
     })
 }
 
@@ -2690,15 +3166,19 @@ fn apply_chat_tools(
         .iter()
         .find(|chat| chat.id == chat_id)
         .ok_or_else(|| "Chat not found".to_string())?;
-    
+
     let message = active_chat
         .messages
         .iter()
         .find(|m| m.id == message_id)
         .ok_or_else(|| "Message not found".to_string())?;
 
-    let folder_root_opt = active_chat.settings.context_folder_path.clone().or_else(|| snapshot.config.paths.workspace_path.clone());
-    
+    let folder_root_opt = active_chat
+        .settings
+        .context_folder_path
+        .clone()
+        .or_else(|| snapshot.config.paths.workspace_path.clone());
+
     let (_, tool_calls) = parse_tool_calls(&message.text);
     if tool_calls.is_empty() {
         return Err("No tool calls found in message".to_string());
@@ -2707,27 +3187,33 @@ fn apply_chat_tools(
     let tool_results: Vec<ToolCallResult> = if let Some(ref folder_root) = folder_root_opt {
         execute_tool_calls(Path::new(folder_root), &tool_calls)
     } else {
-        tool_calls.iter().map(|tc| ToolCallResult {
-            action: tc.action.clone(),
-            path: tc.path.clone(),
-            success: false,
-            message: "No workspace folder is attached to this chat.".to_string(),
-            content: None,
-        }).collect()
+        tool_calls
+            .iter()
+            .map(|tc| ToolCallResult {
+                action: tc.action.clone(),
+                path: tc.path.clone(),
+                success: false,
+                message: "No workspace folder is attached to this chat.".to_string(),
+                content: None,
+            })
+            .collect()
     };
 
     persist_chat_update(&app, &guard, &chat_id, |chat| {
-        let result_lines: Vec<String> = tool_results.iter().map(|r| {
-            let icon = if r.success { "✅" } else { "❌" };
-            let action_label = match r.action.as_str() {
-                "write_file" | "create_file" | "edit_file" => "Wrote",
-                "delete_file" => "Deleted",
-                "read_file" => "Read",
-                "run_command" => "Ran command in",
-                other => other,
-            };
-            format!("{icon} **{action_label}** `{}` — {}", r.path, r.message)
-        }).collect();
+        let result_lines: Vec<String> = tool_results
+            .iter()
+            .map(|r| {
+                let icon = if r.success { "✅" } else { "❌" };
+                let action_label = match r.action.as_str() {
+                    "write_file" | "create_file" | "edit_file" => "Wrote",
+                    "delete_file" => "Deleted",
+                    "read_file" => "Read",
+                    "run_command" => "Ran command in",
+                    other => other,
+                };
+                format!("{icon} **{action_label}** `{}` — {}", r.path, r.message)
+            })
+            .collect();
         chat.messages.push(ChatMessage {
             id: Uuid::new_v4().to_string(),
             role: "tool".to_string(),
@@ -2735,6 +3221,7 @@ fn apply_chat_tools(
             created_at: Utc::now().to_rfc3339(),
             pinned: false,
             attachments: Vec::new(),
+            model_used: None,
         });
         chat.updated_at = Utc::now().to_rfc3339();
     })
@@ -2838,6 +3325,7 @@ fn import_media_attachment(
                 seed: None,
                 source_label: Some(file_name.clone()),
             }],
+            model_used: None,
         });
         chat.updated_at = Utc::now().to_rfc3339();
     })
@@ -2899,6 +3387,7 @@ struct ProviderMediaGenerationContext<'a> {
     app: &'a AppHandle,
     worker_storage: &'a AppStorage,
     secrets: &'a ProviderSecrets,
+    config: Option<&'a ProviderConfig>,
     explicit_request: &'a str,
     kind: &'static str,
     chat_id: &'a str,
@@ -2917,10 +3406,16 @@ async fn run_provider_media_generation(
                 provider.label()
             ),
         );
-        let image_bytes =
-            generate_provider_image(provider, ctx.secrets, ctx.explicit_request, 1024, 1024)
-                .await
-                .map_err(|error| error.to_string())?;
+        let image_bytes = generate_provider_image(
+            provider,
+            ctx.secrets,
+            ctx.config,
+            ctx.explicit_request,
+            1024,
+            1024,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         fs::write(ctx.output_path, image_bytes).map_err(|error| error.to_string())?;
         append_runtime_log(
             ctx.worker_storage,
@@ -2951,6 +3446,7 @@ async fn run_provider_media_generation(
         let video_bytes = generate_provider_video(
             provider,
             ctx.secrets,
+            ctx.config,
             ctx.explicit_request,
             move |status, progress| {
                 let _ = progress_app.emit(
@@ -3168,6 +3664,7 @@ async fn generate_media_from_chat(
                             app: &app,
                             worker_storage: &worker_storage,
                             secrets: &provider_secrets,
+                            config: snapshot.config.providers.get(provider.id()),
                             explicit_request: &explicit_request,
                             kind,
                             chat_id: &chat_id,
@@ -3192,6 +3689,7 @@ async fn generate_media_from_chat(
                 app: &app,
                 worker_storage: &worker_storage,
                 secrets: &provider_secrets,
+                config: snapshot.config.providers.get(provider.id()),
                 explicit_request: &explicit_request,
                 kind,
                 chat_id: &chat_id,
@@ -3249,6 +3747,7 @@ async fn generate_media_from_chat(
                 seed: seed_used,
                 source_label: Some(file_name.clone()),
             }],
+            model_used: Some(model_used.clone()),
         });
         chat.updated_at = Utc::now().to_rfc3339();
     })
@@ -3662,6 +4161,37 @@ fn save_settings(
         generation.max_tokens = generation.max_tokens.map(|tokens| tokens.clamp(512, 8192));
         generation
     });
+    if let Some(provider_configs) = payload.provider_configs {
+        for (raw_id, mut cfg) in provider_configs {
+            let Some(kind) = ProviderKind::from_id(&raw_id) else {
+                continue;
+            };
+            cfg.base_url = cfg
+                .base_url
+                .map(|url| url.trim().trim_end_matches('/').to_string())
+                .filter(|url| !url.is_empty());
+            cfg.default_model = cfg
+                .default_model
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty());
+            let mut seen_enabled = std::collections::HashSet::new();
+            cfg.enabled_models = cfg
+                .enabled_models
+                .into_iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty() && seen_enabled.insert(m.clone()))
+                .collect();
+            let mut seen_cached = std::collections::HashSet::new();
+            cfg.cached_models = cfg
+                .cached_models
+                .into_iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty() && seen_cached.insert(m.clone()))
+                .take(500)
+                .collect();
+            config.providers.insert(kind.id().to_string(), cfg);
+        }
+    }
     let resolved = resolve_paths(&config, &app_root);
     resolved
         .ensure_directories()
@@ -3669,61 +4199,75 @@ fn save_settings(
     write_json(&resolved.config_dir.join("app-config.json"), &config)
         .map_err(|error| error.to_string())?;
     if let Some(provider_updates) = payload.provider_keys {
-        if let Some(openai_key) = provider_updates.openai_key {
-            let trimmed = openai_key.trim().to_string();
-            provider_secrets.set_key(
-                ProviderKind::OpenAI,
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                },
-            );
-        }
-        if let Some(openrouter_key) = provider_updates.openrouter_key {
-            let trimmed = openrouter_key.trim().to_string();
-            provider_secrets.set_key(
-                ProviderKind::OpenRouter,
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                },
-            );
-        }
-        if let Some(gemini_key) = provider_updates.gemini_key {
-            let trimmed = gemini_key.trim().to_string();
-            provider_secrets.set_key(
-                ProviderKind::Gemini,
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                },
-            );
-        }
-        if let Some(claude_key) = provider_updates.claude_key {
-            let trimmed = claude_key.trim().to_string();
-            provider_secrets.set_key(
-                ProviderKind::Claude,
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                },
-            );
-        }
-        if let Some(mistral_key) = provider_updates.mistral_key {
-            let trimmed = mistral_key.trim().to_string();
-            provider_secrets.set_key(
-                ProviderKind::Mistral,
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                },
-            );
-        }
+        let apply_key =
+            |secrets: &mut ProviderSecrets, provider: ProviderKind, next: Option<String>| {
+                if let Some(raw) = next {
+                    let trimmed = raw.trim().to_string();
+                    secrets.set_key(
+                        provider,
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed)
+                        },
+                    );
+                }
+            };
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::OpenAI,
+            provider_updates.openai_key,
+        );
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::OpenRouter,
+            provider_updates.openrouter_key,
+        );
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::Gemini,
+            provider_updates.gemini_key,
+        );
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::Claude,
+            provider_updates.claude_key,
+        );
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::Mistral,
+            provider_updates.mistral_key,
+        );
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::Groq,
+            provider_updates.groq_key,
+        );
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::DeepSeek,
+            provider_updates.deepseek_key,
+        );
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::XAI,
+            provider_updates.xai_key,
+        );
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::Ollama,
+            provider_updates.ollama_key,
+        );
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::LMStudio,
+            provider_updates.lmstudio_key,
+        );
+        apply_key(
+            &mut provider_secrets,
+            ProviderKind::Custom,
+            provider_updates.custom_key,
+        );
     }
     let storage = AppStorage::new(resolved.clone());
     storage
@@ -3754,6 +4298,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppSession(Mutex::new(SessionState::default())))
+        .manage(CancelRegistry::default())
         .invoke_handler(tauri::generate_handler![
             get_app_state,
             initialize_setup,
@@ -3764,6 +4309,8 @@ pub fn run() {
             create_chat,
             select_chat,
             send_chat_message,
+            regenerate_last_assistant_message,
+            cancel_chat_generation,
             send_incognito_chat_message,
             rename_chat,
             set_chat_settings,
@@ -3781,6 +4328,8 @@ pub fn run() {
             create_backup,
             rescan_models,
             save_settings,
+            fetch_provider_models,
+            test_provider_connection,
             get_diagnostics,
             set_chat_folder,
             clear_chat_folder,
@@ -3788,7 +4337,6 @@ pub fn run() {
             apply_chat_tools,
             continue_chat
         ])
-
         .run(tauri::generate_context!())
         .expect("error while running AI Chat application");
 }

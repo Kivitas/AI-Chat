@@ -153,19 +153,17 @@ video-runtime.exe
 
 Runtime binaries should not be committed in normal source commits. Keep only the `.gitkeep` placeholder folders in Git.
 
-## API Keys
+## API Providers & Keys
 
-Open the app, go to `Settings` -> `Providers`, and add the provider keys you want.
+Open the app, go to **Providers** in the sidebar, toggle **Providers enabled**, and configure any providers you want:
 
-Supported provider key fields:
+- **Cloud APIs**: OpenAI, OpenRouter, Gemini, Claude, Mistral, Groq, DeepSeek, xAI
+- **Local OpenAI-compatible servers**: Ollama (`http://localhost:11434/v1`), LM Studio (`http://localhost:1234/v1`)
+- **Custom**: Any OpenAI-compatible base URL or proxy
 
-- OpenAI
-- OpenRouter
-- Gemini
-- Claude
-- Mistral
+Each provider supports an optional base URL override, connection testing, live `/models` fetching, a default model picker, pinned models for the chat switcher, and custom model IDs.
 
-Keys are stored locally under:
+API keys are stored encrypted under:
 
 ```text
 Data/Config/Accounts/

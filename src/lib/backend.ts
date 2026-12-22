@@ -15,6 +15,8 @@ import type {
   DiagnosticsReport,
   FolderContext,
   MediaPromptPreview,
+  ProviderModelInfo,
+  ProviderTestResult,
   SettingsUpdatePayload,
   SetupPayload,
 } from "../types";
@@ -82,6 +84,14 @@ export const backend = {
     return invoke("send_chat_message", { chatId, text });
   },
 
+  regenerateMessage(chatId: string, messageId: string): Promise<AppSnapshot> {
+    return invoke("regenerate_last_assistant_message", { chatId, messageId });
+  },
+
+  cancelGeneration(chatId: string): Promise<boolean> {
+    return invoke("cancel_chat_generation", { chatId });
+  },
+
   /** Incognito: uses real inference but result is not persisted to disk. */
   sendIncognitoChatMessage(chatId: string, text: string): Promise<ChatMessage> {
     return invoke("send_incognito_chat_message", { chatId, text });
@@ -116,9 +126,35 @@ export const backend = {
     return invoke("generate_video_from_chat", { chatId, prompt });
   },
 
-  // ── Models ────────────────────────────────────────────────────────────────
+  // ── Models & Providers ────────────────────────────────────────────────────
   rescanModels(): Promise<AppSnapshot> {
     return invoke("rescan_models");
+  },
+
+  fetchProviderModels(
+    providerId: string,
+    baseUrlOverride?: string | null,
+    apiKeyOverride?: string | null,
+  ): Promise<ProviderModelInfo[]> {
+    return invoke("fetch_provider_models", {
+      providerId,
+      baseUrlOverride: baseUrlOverride ?? null,
+      apiKeyOverride: apiKeyOverride ?? null,
+    });
+  },
+
+  testProviderConnection(
+    providerId: string,
+    baseUrlOverride?: string | null,
+    apiKeyOverride?: string | null,
+    modelOverride?: string | null,
+  ): Promise<ProviderTestResult> {
+    return invoke("test_provider_connection", {
+      providerId,
+      baseUrlOverride: baseUrlOverride ?? null,
+      apiKeyOverride: apiKeyOverride ?? null,
+      modelOverride: modelOverride ?? null,
+    });
   },
 
   // ── Settings ──────────────────────────────────────────────────────────────

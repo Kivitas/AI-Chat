@@ -27,13 +27,19 @@ use crate::{
 const ATTACHMENT_PREVIEW_CHAR_LIMIT: usize = 12_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ProviderSecrets {
     pub openai_key: Option<String>,
     pub openrouter_key: Option<String>,
     pub gemini_key: Option<String>,
     pub claude_key: Option<String>,
     pub mistral_key: Option<String>,
+    pub groq_key: Option<String>,
+    pub deepseek_key: Option<String>,
+    pub xai_key: Option<String>,
+    pub ollama_key: Option<String>,
+    pub lmstudio_key: Option<String>,
+    pub custom_key: Option<String>,
 }
 
 impl ProviderSecrets {
@@ -44,6 +50,12 @@ impl ProviderSecrets {
             ProviderKind::Gemini => self.gemini_key.as_deref(),
             ProviderKind::Claude => self.claude_key.as_deref(),
             ProviderKind::Mistral => self.mistral_key.as_deref(),
+            ProviderKind::Groq => self.groq_key.as_deref(),
+            ProviderKind::DeepSeek => self.deepseek_key.as_deref(),
+            ProviderKind::XAI => self.xai_key.as_deref(),
+            ProviderKind::Ollama => self.ollama_key.as_deref(),
+            ProviderKind::LMStudio => self.lmstudio_key.as_deref(),
+            ProviderKind::Custom => self.custom_key.as_deref(),
         }
     }
 
@@ -54,6 +66,12 @@ impl ProviderSecrets {
             ProviderKind::Gemini => self.gemini_key = value,
             ProviderKind::Claude => self.claude_key = value,
             ProviderKind::Mistral => self.mistral_key = value,
+            ProviderKind::Groq => self.groq_key = value,
+            ProviderKind::DeepSeek => self.deepseek_key = value,
+            ProviderKind::XAI => self.xai_key = value,
+            ProviderKind::Ollama => self.ollama_key = value,
+            ProviderKind::LMStudio => self.lmstudio_key = value,
+            ProviderKind::Custom => self.custom_key = value,
         }
     }
 
@@ -63,6 +81,12 @@ impl ProviderSecrets {
             && self.gemini_key.is_none()
             && self.claude_key.is_none()
             && self.mistral_key.is_none()
+            && self.groq_key.is_none()
+            && self.deepseek_key.is_none()
+            && self.xai_key.is_none()
+            && self.ollama_key.is_none()
+            && self.lmstudio_key.is_none()
+            && self.custom_key.is_none()
     }
 }
 
@@ -828,6 +852,8 @@ fn scan_model_dir(
             available: true,
             favorite: false,
             missing: false,
+            provider_id: None,
+            model_name: None,
         });
     }
 

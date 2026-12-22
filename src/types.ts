@@ -1,10 +1,24 @@
 export type ViewId =
   | "chat"
+  | "providers"
   | "models"
   | "gallery"
   | "settings"
   | "backups"
   | "diagnostics";
+
+export type ProviderId =
+  | "openai"
+  | "openrouter"
+  | "gemini"
+  | "claude"
+  | "mistral"
+  | "groq"
+  | "deepseek"
+  | "xai"
+  | "ollama"
+  | "lmstudio"
+  | "custom";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool" | "media";
 export type MediaType = "image" | "video" | "file";
@@ -29,6 +43,14 @@ export interface PathConfig {
   workspacePath?: string | null;
   logsDir: string;
   runtimesDir: string;
+}
+
+export interface ProviderConfig {
+  enabled?: boolean | null;
+  baseUrl?: string | null;
+  defaultModel?: string | null;
+  enabledModels: string[];
+  cachedModels: string[];
 }
 
 export interface AppConfig {
@@ -68,6 +90,7 @@ export interface AppConfig {
     gpuLayers?: number | null;
     maxTokens?: number | null;
   } | null;
+  providers?: Record<string, ProviderConfig>;
 }
 
 export type ResolvedDirectories = PathConfig;
@@ -107,6 +130,8 @@ export interface ModelRecord {
   available: boolean;
   favorite: boolean;
   missing: boolean;
+  providerId?: ProviderId | string | null;
+  modelName?: string | null;
 }
 
 export interface RuntimeRecord {
@@ -119,12 +144,39 @@ export interface RuntimeRecord {
 }
 
 export interface ProviderStatus {
-  id: "openai" | "openrouter" | "gemini" | "claude" | "mistral";
+  id: ProviderId;
   label: string;
+  category: "cloud" | "local_server" | "custom";
+  description: string;
+  requiresKey: boolean;
+  supportsBaseUrl: boolean;
+  defaultBaseUrl: string;
+  baseUrl: string;
   defaultModelId: string;
+  configuredModelId: string;
+  suggestedModels: string[];
+  enabledModels: string[];
+  cachedModels: string[];
+  enabled: boolean;
   hasKey: boolean;
   available: boolean;
   note: string;
+  supportsImageGen: boolean;
+  supportsVideoGen: boolean;
+}
+
+export interface ProviderModelInfo {
+  id: string;
+  label?: string | null;
+  contextLength?: number | null;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  providerId: string;
+  model: string;
+  latencyMs: number;
+  message: string;
 }
 
 export interface MediaAsset {
@@ -147,6 +199,7 @@ export interface ChatMessage {
   createdAt: string;
   pinned: boolean;
   attachments: MediaAsset[];
+  modelUsed?: string | null;
 }
 
 export interface ChatSettings {
@@ -290,7 +343,14 @@ export interface SettingsUpdatePayload {
     geminiKey?: string | null;
     claudeKey?: string | null;
     mistralKey?: string | null;
+    groqKey?: string | null;
+    deepseekKey?: string | null;
+    xaiKey?: string | null;
+    ollamaKey?: string | null;
+    lmstudioKey?: string | null;
+    customKey?: string | null;
   } | null;
+  providerConfigs?: Record<string, ProviderConfig> | null;
 }
 
 export interface ChatSettingsUpdatePayload {
