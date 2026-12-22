@@ -1,7 +1,15 @@
 import "katex/dist/katex.min.css";
 import "highlight.js/styles/github-dark.css";
-import { Brain, Check, ChevronDown, Copy } from "lucide-react";
-import { memo, useEffect, useState } from "react";
+import {
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Code2,
+  Copy,
+  WrapText,
+} from "lucide-react";
+import { memo, useEffect, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import rehypeKatex from "rehype-katex";
@@ -85,7 +93,8 @@ function CopyButton({ text }: { text: string }) {
   return (
     <button
       type="button"
-      className="md-code-copy"
+      className={`md-code-copy${copied ? " copied" : ""}`}
+      title="Copy code"
       onClick={() => {
         navigator.clipboard.writeText(text).catch(() => {});
         setCopied(true);
@@ -103,7 +112,7 @@ const HIGHLIGHT_LANGUAGES = [
   "python", "javascript", "typescript", "rust", "cpp", "c", "java", "go",
   "bash", "shell", "sh", "json", "html", "css", "sql", "yaml", "toml",
   "markdown", "r", "latex", "matlab", "haskell", "kotlin", "swift", "php",
-  "ruby", "scala", "dart", "lua", "perl", "zig",
+  "ruby", "scala", "dart", "lua", "perl", "zig", "diff", "xml",
 ];
 
 async function loadHljs() {
@@ -113,16 +122,35 @@ async function loadHljs() {
   return hljs;
 }
 
+const LANG_ALIAS: Record<string, string> = {
+  ts: "typescript",
+  tsx: "typescript",
+  js: "javascript",
+  jsx: "javascript",
+  rs: "rust",
+  py: "python",
+  sh: "bash",
+  yml: "yaml",
+  md: "markdown",
+};
+
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
-  const highlightKey = `${lang}\u0000${code}`;
+  const [wrapped, setWrapped] = useState(false);
+  const lines = useMemo(() => code.split("\n"), [code]);
+  const isLong = lines.length > 26;
+  const [collapsed, setCollapsed] = useState(false);
+
+  const normalizedLang = LANG_ALIAS[lang.toLowerCase()] ?? lang.toLowerCase();
+  const isDiff = normalizedLang === "diff";
+  const highlightKey = `${normalizedLang}\u0000${code}`;
   const [highlighted, setHighlighted] = useState<{ key: string; value: string } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    if (!code) return;
+    if (!code || isDiff) return;
 
     void loadHljs().then((hl) => {
-      const validLang = lang && HIGHLIGHT_LANGUAGES.includes(lang.toLowerCase()) ? lang.toLowerCase() : null;
+      const validLang = normalizedLang && HIGHLIGHT_LANGUAGES.includes(normalizedLang) ? normalizedLang : null;
       try {
         const result = validLang
           ? hl.highlight(code, { language: validLang, ignoreIllegals: true })
@@ -136,33 +164,86 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     return () => {
       cancelled = true;
     };
-  }, [code, highlightKey, lang]);
+  }, [code, highlightKey, isDiff, normalizedLang]);
 
   const highlightedHtml = highlighted?.key === highlightKey ? highlighted.value : null;
+  const showGutter = lines.length > 1 && !isDiff;
 
   return (
-    <div className="md-code-block">
+    <div className={`md-code-block${wrapped ? " wrapped" : ""}${collapsed ? " collapsed" : ""}${isDiff ? " is-diff" : ""}`}>
       <div className="md-code-head">
-        <span className="md-code-lang">{lang || "text"}</span>
-        <CopyButton text={code} />
+        <div className="md-code-head-left">
+          <Code2 size={12} className="md-code-icon" />
+          <span className="md-code-lang">{lang || "code"}</span>
+          <span className="md-code-meta">{lines.length} {lines.length === 1 ? "line" : "lines"}</span>
+        </div>
+        <div className="md-code-head-actions">
+          <button
+            type="button"
+            className={`md-code-tool${wrapped ? " active" : ""}`}
+            title={wrapped ? "Disable line wrap" : "Wrap long lines"}
+            onClick={() => setWrapped((v) => !v)}
+          >
+            <WrapText size={11} />
+          </button>
+          {isLong && (
+            <button
+              type="button"
+              className="md-code-tool"
+              title={collapsed ? "Expand code" : "Collapse code"}
+              onClick={() => setCollapsed((v) => !v)}
+            >
+              {collapsed ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+            </button>
+          )}
+          <CopyButton text={code} />
+        </div>
       </div>
-      <pre>
-        {highlightedHtml ? (
-          <code
-            className={lang ? `language-${lang} hljs` : "hljs"}
-            dangerouslySetInnerHTML={{ __html: highlightedHtml }}
-          />
-        ) : (
-          <code className={lang ? `language-${lang}` : ""}>{code}</code>
-        )}
-      </pre>
+      {!collapsed && (
+        <div className="md-code-scroll">
+          {showGutter && (
+            <div className="md-code-gutter" aria-hidden="true">
+              {lines.map((_, i) => (
+                <span key={i}>{i + 1}</span>
+              ))}
+            </div>
+          )}
+          <pre className="md-code-pre">
+            {isDiff ? (
+              <code className="md-diff-code">
+                {lines.map((line, i) => {
+                  const cls = line.startsWith("+") && !line.startsWith("+++")
+                    ? "diff-add"
+                    : line.startsWith("-") && !line.startsWith("---")
+                      ? "diff-del"
+                      : line.startsWith("@@")
+                        ? "diff-hunk"
+                        : line.startsWith("---") || line.startsWith("+++")
+                          ? "diff-meta"
+                          : "";
+                  return (
+                    <span key={i} className={`md-diff-line ${cls}`}>{line || " "}</span>
+                  );
+                })}
+              </code>
+            ) : highlightedHtml ? (
+              <code
+                className={normalizedLang ? `language-${normalizedLang} hljs` : "hljs"}
+                dangerouslySetInnerHTML={{ __html: highlightedHtml }}
+              />
+            ) : (
+              <code className={normalizedLang ? `language-${normalizedLang}` : ""}>{code}</code>
+            )}
+          </pre>
+        </div>
+      )}
     </div>
   );
 }
 
 const markdownComponents: Components = {
   code({ children, className }) {
-    const match = /language-(\w+)/.exec(className ?? "");
+    const match = /language-([\w+-]+)/.exec(className ?? "");
     const lang = match?.[1] ?? "";
     const raw = String(children).replace(/\n$/, "");
     const isBlock = raw.includes("\n") || !!match;

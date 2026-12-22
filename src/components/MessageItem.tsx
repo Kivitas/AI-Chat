@@ -6,9 +6,11 @@ import {
   FileUp,
   Film,
   Image,
+  Maximize2,
   Pencil,
   Pin,
   RotateCcw,
+  Sparkles,
   Trash2,
   Volume2,
 } from "lucide-react";
@@ -17,6 +19,7 @@ import { MessageRenderer } from "../MessageRenderer";
 import { backend } from "../lib/backend";
 import { initial } from "../lib/utils";
 import type { ChatMessage, ChatRecord, MediaAsset, ProfileRecord, CharacterRecord } from "../types";
+import { CinemaVideoPlayer, WaveformAudioPlayer } from "./MediaPlayers";
 
 export function MessageAttachmentPreview({
   asset,
@@ -34,12 +37,12 @@ export function MessageAttachmentPreview({
   const label =
     asset.sourceLabel ??
     (asset.kind === "image"
-      ? "Image"
+      ? "Generated image"
       : asset.kind === "video"
-        ? "Video"
+        ? "Generated video"
         : asset.kind === "audio"
-          ? "Audio"
-          : "File");
+          ? "Generated audio"
+          : "Attachment");
   const prompt = asset.prompt ?? asset.contentPreview ?? "";
 
   function handleCopyPrompt() {
@@ -49,66 +52,170 @@ export function MessageAttachmentPreview({
     setTimeout(() => setCopied(false), 1400);
   }
 
-  return (
-    <div className={`message-attachment ${asset.kind} ${isPending ? "pending" : ""}${isFailed ? " failed" : ""}`}>
-      <div className="message-attachment-preview">
-        {asset.kind === "image" && src && !isPending && !isFailed ? (
+  // Dedicated editorial Image Card
+  if (asset.kind === "image" && src && !isPending && !isFailed) {
+    return (
+      <figure className="media-showcase image">
+        <div className="media-showcase-visual">
           <button
             type="button"
-            className="attachment-image-btn"
-            title="Expand preview"
+            className="media-showcase-img-btn"
+            aria-label={`Expand ${label}`}
             onClick={() => onPreview?.(asset)}
           >
-            <img src={src} alt={label} />
+            <img src={src} alt={label} loading="lazy" />
           </button>
-        ) : asset.kind === "video" && fullSrc && !isPending && !isFailed ? (
-          <video src={fullSrc} controls preload="metadata" />
-        ) : asset.kind === "audio" && fullSrc && !isPending && !isFailed ? (
-          <div className="attachment-audio-wrap">
-            <Volume2 size={18} />
-            <audio src={fullSrc} controls preload="metadata" />
+          <div className="media-showcase-overlay">
+            <button
+              type="button"
+              className="media-overlay-btn"
+              title="Open full preview"
+              onClick={() => onPreview?.(asset)}
+            >
+              <Maximize2 size={13} />
+            </button>
+            {fullSrc && (
+              <a className="media-overlay-btn" href={fullSrc} download={label} title="Download image">
+                <Download size={13} />
+              </a>
+            )}
           </div>
-        ) : asset.kind === "file" && asset.contentPreview ? (
+          {asset.modelUsed && <span className="media-showcase-badge">{asset.modelUsed}</span>}
+        </div>
+        <figcaption className="media-showcase-footer">
+          <div className="media-showcase-title-row">
+            <strong>{label}</strong>
+            <div className="media-showcase-actions">
+              {prompt && (
+                <button type="button" className="msg-action-btn" onClick={handleCopyPrompt}>
+                  {copied ? <Check size={11} /> : <Copy size={11} />}
+                  <span>{copied ? "Copied" : "Prompt"}</span>
+                </button>
+              )}
+              {fullSrc && (
+                <a className="msg-action-btn" href={fullSrc} download={label}>
+                  <Download size={11} />
+                  <span>Save</span>
+                </a>
+              )}
+            </div>
+          </div>
+          {prompt && <p className="media-showcase-prompt">{prompt}</p>}
+        </figcaption>
+      </figure>
+    );
+  }
+
+  // Dedicated Cinema Video Card
+  if (asset.kind === "video" && fullSrc && !isPending && !isFailed) {
+    return (
+      <figure className="media-showcase video">
+        <div className="media-showcase-visual">
+          <CinemaVideoPlayer
+            src={fullSrc}
+            poster={asset.thumbnailPath ? backend.toAssetUrl(asset.thumbnailPath) : undefined}
+            label={label}
+            onExpand={() => onPreview?.(asset)}
+          />
+          {asset.modelUsed && <span className="media-showcase-badge">{asset.modelUsed}</span>}
+        </div>
+        <figcaption className="media-showcase-footer">
+          <div className="media-showcase-title-row">
+            <strong>{label}</strong>
+            <div className="media-showcase-actions">
+              {prompt && (
+                <button type="button" className="msg-action-btn" onClick={handleCopyPrompt}>
+                  {copied ? <Check size={11} /> : <Copy size={11} />}
+                  <span>{copied ? "Copied" : "Prompt"}</span>
+                </button>
+              )}
+              <a className="msg-action-btn" href={fullSrc} download={label}>
+                <Download size={11} />
+                <span>Save</span>
+              </a>
+            </div>
+          </div>
+          {prompt && <p className="media-showcase-prompt">{prompt}</p>}
+        </figcaption>
+      </figure>
+    );
+  }
+
+  // Dedicated Waveform Audio Card
+  if (asset.kind === "audio" && fullSrc && !isPending && !isFailed) {
+    return (
+      <div className="media-showcase audio">
+        <div className="media-audio-head">
+          <div className="media-audio-title">
+            <span className="media-audio-pill"><Volume2 size={12} /> Audio</span>
+            <strong>{label}</strong>
+          </div>
+          {asset.modelUsed && <span className="msg-model-badge">{asset.modelUsed}</span>}
+        </div>
+        <WaveformAudioPlayer src={fullSrc} seed={asset.id + label} label={label} />
+        <div className="media-showcase-footer">
+          {prompt && <p className="media-showcase-prompt">{prompt}</p>}
+          <div className="media-showcase-actions">
+            {prompt && (
+              <button type="button" className="msg-action-btn" onClick={handleCopyPrompt}>
+                {copied ? <Check size={11} /> : <Copy size={11} />}
+                <span>{copied ? "Copied" : "Script"}</span>
+              </button>
+            )}
+            <a className="msg-action-btn" href={fullSrc} download={label}>
+              <Download size={11} />
+              <span>Save</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Rich pending/failed/file attachment card
+  if (isPending) {
+    return (
+      <div className={`media-showcase pending ${asset.kind}`}>
+        <div className="media-pending-stage">
+          <div className="media-pending-shimmer" aria-hidden="true" />
+          <div className="media-pending-content">
+            <span className="media-pending-icon">
+              {asset.kind === "video" ? <Film size={18} /> : asset.kind === "audio" ? <Volume2 size={18} /> : <Sparkles size={18} />}
+            </span>
+            <strong>Generating {asset.kind}…</strong>
+            {asset.modelUsed && <span className="msg-model-badge">{asset.modelUsed}</span>}
+          </div>
+          {asset.kind === "audio" && (
+            <div className="media-pending-wave" aria-hidden="true">
+              {Array.from({ length: 18 }, (_, i) => (
+                <span key={i} style={{ animationDelay: `${i * 75}ms` }} />
+              ))}
+            </div>
+          )}
+        </div>
+        {prompt && <p className="media-showcase-prompt media-pending-prompt">{prompt}</p>}
+      </div>
+    );
+  }
+
+  return (
+    <div className={`message-attachment ${asset.kind}${isFailed ? " failed" : ""}`}>
+      <div className="message-attachment-preview">
+        {asset.kind === "file" && asset.contentPreview ? (
           <pre>{asset.contentPreview.replace(/^Extracted text from .*?:\n/, "").slice(0, 320)}</pre>
         ) : (
           <div className="generation-placeholder">
-            {asset.kind === "video" ? (
-              <Film size={24} />
-            ) : asset.kind === "audio" ? (
-              <Volume2 size={24} />
-            ) : asset.kind === "image" ? (
-              <Image size={24} />
-            ) : (
-              <FileUp size={24} />
-            )}
-            {isPending && <span className="generation-spinner" aria-hidden="true" />}
+            {asset.kind === "video" ? <Film size={24} /> : asset.kind === "audio" ? <Volume2 size={24} /> : asset.kind === "image" ? <Image size={24} /> : <FileUp size={24} />}
           </div>
         )}
       </div>
       <div className="message-attachment-meta">
         <strong>{label}</strong>
         <span>
-          {isPending ? "Generating" : isFailed ? "Failed" : "Ready"}
+          {isFailed ? "Failed" : "Ready"}
           {asset.modelUsed ? ` · ${asset.modelUsed}` : ""}
         </span>
         {prompt && <small>{prompt}</small>}
-        {!isPending && !isFailed && (prompt || fullSrc) && (
-          <div className="attachment-actions">
-            {prompt && (
-              <button type="button" className="msg-action-btn" onClick={handleCopyPrompt}>
-                {copied ? <Check size={10} /> : <Copy size={10} />}
-                <span>{copied ? "Copied" : "Prompt"}</span>
-              </button>
-            )}
-            {fullSrc && (
-              <a className="msg-action-btn" href={fullSrc} download={label}>
-                <Download size={10} />
-                <span>Download</span>
-              </a>
-            )}
-          </div>
-        )}
-        {isPending && <div className="generation-bar" aria-hidden="true"><i /></div>}
       </div>
     </div>
   );

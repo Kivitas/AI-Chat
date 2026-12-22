@@ -38,6 +38,7 @@ import type {
   WorkspaceGitStatus,
   WorkspaceSearchHit,
 } from "../types";
+import { CodeEditorSurface } from "./CodeEditorSurface";
 import { ModelPicker } from "./ModelPicker";
 
 interface OpenTab {
@@ -618,25 +619,17 @@ export function CodeView({
                 ))}
               </div>
             ) : (
-              <div className="code-editor-surface">
-                <div className="code-gutter" aria-hidden="true">
-                  {Array.from({ length: Math.min(activeLineCount, 600) }, (_, i) => (
-                    <span key={i}>{i + 1}</span>
-                  ))}
-                </div>
-                <textarea
-                  className="code-textarea"
-                  spellCheck={false}
-                  value={activeTab.content}
-                  onChange={(e) =>
-                    setOpenTabs((prev) =>
-                      prev.map((t) =>
-                        t.relPath === activeTab.relPath ? { ...t, content: e.target.value } : t,
-                      ),
-                    )
-                  }
-                />
-              </div>
+              <CodeEditorSurface
+                relPath={activeTab.relPath}
+                value={activeTab.content}
+                onChange={(next) =>
+                  setOpenTabs((prev) =>
+                    prev.map((t) =>
+                      t.relPath === activeTab.relPath ? { ...t, content: next } : t,
+                    ),
+                  )
+                }
+              />
             )}
           </div>
 
@@ -792,9 +785,16 @@ export function CodeView({
                                 )}
                               </div>
                               {previewDiff ? (
-                                <pre className="code-tool-preview diff">
-                                  {previewDiff.split("\n").slice(0, 12).join("\n")}
-                                </pre>
+                                <div className="code-tool-diff">
+                                  {parseUnifiedDiff(previewDiff).slice(0, 14).map((line, li) => (
+                                    <div key={li} className={`tool-diff-row ${line.kind}`}>
+                                      <span className="tool-diff-sign">
+                                        {line.kind === "add" ? "+" : line.kind === "del" ? "−" : " "}
+                                      </span>
+                                      <code>{line.text || " "}</code>
+                                    </div>
+                                  ))}
+                                </div>
                               ) : call.content ? (
                                 <pre className="code-tool-preview">
                                   {call.content.slice(0, 260)}

@@ -182,7 +182,7 @@ export function Sidebar({
                         <div className="chat-item-top">
                           <span className="chat-item-title">
                             {c.favorite && <Star size={10} className="chat-pin-icon" fill="currentColor" />}
-                            {c.title}
+                            <span className="chat-item-title-text">{c.title}</span>
                           </span>
                           <span className="chat-item-date">{fmtShortDate(c.updatedAt)}</span>
                         </div>

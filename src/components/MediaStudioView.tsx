@@ -31,6 +31,7 @@ import type {
   MediaType,
   ProviderStatus,
 } from "../types";
+import { CinemaVideoPlayer, WaveformAudioPlayer } from "./MediaPlayers";
 
 export type StudioTab = "image" | "video" | "audio" | "gallery";
 
@@ -578,11 +579,16 @@ function GalleryCard({
             <span className="gallery-zoom-badge"><Maximize2 size={12} /></span>
           </button>
         ) : asset.kind === "video" && fullSrc ? (
-          <video src={fullSrc} controls preload="metadata" />
+          <CinemaVideoPlayer
+            src={fullSrc}
+            poster={asset.thumbnailPath ? backend.toAssetUrl(asset.thumbnailPath) : undefined}
+            compact
+            label={label}
+            onExpand={() => onOpenLightbox(asset)}
+          />
         ) : asset.kind === "audio" && fullSrc ? (
           <div className="gallery-audio-stage">
-            <div className="gallery-audio-icon"><Volume2 size={22} /></div>
-            <audio src={fullSrc} controls preload="metadata" />
+            <WaveformAudioPlayer src={fullSrc} seed={asset.id + label} compact label={label} />
           </div>
         ) : (
           <div className="gallery-file-stage">
@@ -594,12 +600,12 @@ function GalleryCard({
 
       <div className="gallery-card-body">
         <div className="gallery-card-title">
-          <strong>{label}</strong>
+          <strong title={label}>{label}</strong>
           <span className="gallery-kind-tag">{asset.kind}</span>
         </div>
-        <div className="gallery-card-meta">
-          {asset.modelUsed && <span>{asset.modelUsed}</span>}
-          <span>{entry.chatTitle}</span>
+        <div className="gallery-card-meta-stack">
+          {asset.modelUsed && <span className="gallery-model-chip">{asset.modelUsed}</span>}
+          <span className="gallery-chat-label" title={entry.chatTitle}>{entry.chatTitle}</span>
         </div>
         {prompt && <p className="gallery-card-prompt">{prompt}</p>}
         <div className="gallery-card-actions">
@@ -610,7 +616,7 @@ function GalleryCard({
               onClick={() => onCopyPrompt(asset.id, prompt)}
             >
               {copied ? <Check size={11} /> : <Copy size={11} />}
-              <span>{copied ? "Copied" : "Prompt"}</span>
+              <span>{copied ? "Copied" : asset.kind === "audio" ? "Script" : "Prompt"}</span>
             </button>
           )}
           {fullSrc && (

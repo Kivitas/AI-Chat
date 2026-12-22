@@ -2,6 +2,7 @@ import { Check, Copy, Download, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { backend } from "../lib/backend";
 import type { MediaAsset } from "../types";
+import { CinemaVideoPlayer, WaveformAudioPlayer } from "./MediaPlayers";
 
 interface MediaLightboxProps {
   asset: MediaAsset | null;
@@ -68,9 +69,11 @@ export function MediaLightbox({ asset, onClose }: MediaLightboxProps) {
           {asset.kind === "image" && src ? (
             <img src={src} alt={label} />
           ) : asset.kind === "video" && src ? (
-            <video src={src} controls autoPlay />
+            <CinemaVideoPlayer src={src} label={label} />
           ) : asset.kind === "audio" && src ? (
-            <audio src={src} controls autoPlay />
+            <div className="media-lightbox-audio">
+              <WaveformAudioPlayer src={src} seed={asset.id + label} label={label} />
+            </div>
           ) : null}
         </div>
         {prompt && <p className="media-lightbox-prompt">{prompt}</p>}

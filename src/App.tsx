@@ -25,6 +25,7 @@ import type { ChangeEvent, MouseEvent as ReactMouseEvent } from "react";
 import "./App.css";
 import "./styles/overhaul.css";
 import "./styles/studio-and-code.css";
+import "./styles/media-and-code-polish.css";
 import { WorkspacePanel } from "./WorkspacePanel";
 import { CodeView } from "./components/CodeView";
 import { Collapsible } from "./components/Collapsible";

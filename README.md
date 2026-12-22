@@ -7,12 +7,30 @@ Built with **Tauri v2**, **React**, **TypeScript**, and **Rust**. Chats and API 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![CI](https://github.com/Kivitas/ai-chat/actions/workflows/ci.yml/badge.svg)](https://github.com/Kivitas/ai-chat/actions/workflows/ci.yml)
 
+## Screenshots
+
+| Code Mode (3-pane IDE) | Chat — Reasoning, LaTeX, Code & Diff |
+| :---: | :---: |
+| ![Code Mode IDE](Docs/screenshots/code-mode.png) | ![Chat with Reasoning, LaTeX, Code and Diff blocks](Docs/screenshots/chat-code-diff.png) |
+
+| Generated Image & Video Cards | Cinema Video & Waveform Audio Player |
+| :---: | :---: |
+| ![Editorial Image and Cinema Video cards](Docs/screenshots/chat-image-video.png) | ![Cinema Video and Waveform Audio players](Docs/screenshots/chat-video-audio.png) |
+
+| Media Studio | Media Gallery (Image · Video · Audio) |
+| :---: | :---: |
+| ![Media Studio](Docs/screenshots/media-studio.png) | ![Media Gallery](Docs/screenshots/media-gallery.png) |
+
+| 11 API Providers & Model Selection | Light Theme (Graphite) |
+| :---: | :---: |
+| ![Providers View](Docs/screenshots/providers.png) | ![Graphite Light Theme](Docs/screenshots/chat-light.png) |
+
 ## Highlights
 
 - **Modern Chat Interface**
   - Clean floating composer with inline searchable model switcher, file/folder attachments, and one-click **Stop** & **Regenerate** controls.
   - Date-grouped sidebar (**Pinned**, **Today**, **Yesterday**, **Previous 7 days**, **Older**), archive toggle, search, and quick pin buttons.
-  - Rich message rendering with GitHub-flavored Markdown, syntax-highlighted code blocks with copy feedback, KaTeX math, and collapsible **`<think>...</think>` reasoning panels**.
+  - Rich message rendering with GitHub-flavored Markdown, IDE-grade code blocks (line-number gutter, line count, word-wrap toggle, collapse toggle, colored `diff` blocks, green copy feedback), KaTeX math, and collapsible **`<think>...</think>` reasoning panels**.
   - Curated light, dark, and AMOLED/night themes with minimal, card, or bubble message styles.
   - Keyboard shortcuts: `Ctrl/Cmd+K` (model picker / search), `Ctrl/Cmd+N` (new chat), `Escape` (close popovers & modals).
   - Incognito mode for ephemeral replies that are never persisted to disk.
@@ -32,17 +50,20 @@ Built with **Tauri v2**, **React**, **TypeScript**, and **Rust**. Chats and API 
 
 - **Code Mode (Claude Code / Codex-style IDE)**
   - 3-pane workspace with **Files** tree (create/open/delete), **Search** across files, and **Git** branch/status/unified diff viewer.
-  - Multi-tab editor with line numbers, dirty indicator, and `Ctrl/Cmd+S` save.
+  - Multi-tab live **syntax-highlighted editor** (`highlight.js` overlay for TypeScript, JavaScript, Rust, Python, CSS, HTML, JSON, Markdown, and more) with line numbers, dirty indicator, and `Ctrl/Cmd+S` save.
   - Collapsible integrated **Terminal** with exit code badges, stdout/stderr history, and one-click **Ask AI to fix** on failures.
-  - Coding Agent chat powered by any configured local or cloud model, with slash presets (`/fix`, `/explain`, `/test`, `/refactor`, `/review`), reviewable **diff preview cards** (`patch_file`, `write_file`, `create_file`, `delete_file`, `read_file`, `list_files`, `search_code`), and **Ask before apply** vs **Auto-apply loop** mode.
+  - Coding Agent chat powered by any configured local or cloud model, with slash presets (`/fix`, `/explain`, `/test`, `/refactor`, `/review`), color-coded green/red **diff preview cards** (`patch_file`, `write_file`, `create_file`, `delete_file`, `read_file`, `list_files`, `search_code`), and **Ask before apply** vs **Auto-apply loop** mode.
   - Strict workspace path sanitization (`resolve_safe_workspace_path`) blocking absolute paths, `..` traversal, and symlink escapes.
 
-- **Media Studio (Images, Videos & Audio/TTS)**
+- **Media Studio & Custom In-App Players (Images, Videos & Audio/TTS)**
   - Dedicated **Studio** view with **Image**, **Video**, **Audio (TTS)**, and **Gallery** tabs.
+  - **Custom Waveform Audio Player**: seekable waveform bars with animated playback glow, play/pause, duration readout, speed selector (`0.75×–2×`), mute toggle, script copy, and save.
+  - **Custom Cinema Video Player**: widescreen 16:9 stage with poster thumbnail support, floating play button, gradient timeline scrub bar, mute, fullscreen, and lightbox expand.
+  - **Editorial Image Cards & Shimmer States**: crisp aspect framing, glass model badges, hover quick actions (expand/download), prompt caption, and animated shimmer skeletons while generating.
   - **Images**: OpenAI (`gpt-image-1`), Google Gemini Imagen (`imagen-3.0-generate-002`), Custom endpoints, or local runtimes — configurable size, quality, and format (`png`/`jpeg`/`webp`).
   - **Videos**: OpenAI Sora (`sora-2`), Custom endpoints, or local runtimes — configurable resolution and duration.
   - **Audio (TTS)**: OpenAI (`gpt-4o-mini-tts`, `tts-1`, `tts-1-hd`), Custom endpoints, or local `piper`/`kokoro` runtimes — 10 selectable voices, format (`mp3`/`wav`/`opus`/`flac`/`aac`), and speed control (`0.5×–2.0×`).
-  - Upgraded **Gallery** with kind filters, search, inline audio/video players, full-screen **Lightbox** preview, copy prompt, download, and delete actions.
+  - Upgraded **Gallery** with kind filters, search, stacked 2-line metadata badges, inline players, full-screen **Lightbox** preview, copy prompt/script, download, and delete actions.
 
 - **Local-First Models & Workspace Tools**
   - Runs local `.gguf` chat models through isolated `llama-cli` execution.
